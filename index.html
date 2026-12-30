@@ -49,11 +49,19 @@
       backdrop-filter: blur(6px);
       -webkit-backdrop-filter: blur(6px);
       font-size: 14px;
+      line-height: 1.5;
       letter-spacing: 0.08em;
+      text-align: center;
       color: #ccf7ff;
       text-shadow: 0 0 10px rgba(0, 229, 255, 0.65);
       white-space: nowrap;
       transition: opacity 0.6s ease, transform 0.6s ease;
+    }
+
+    #hint .hint-sub {
+      margin-top: 4px;
+      font-size: 0.92em;
+      color: #8eeeff;
     }
 
     #hint.faded {
@@ -75,14 +83,906 @@
   <canvas id="tunnel-canvas"></canvas>
 
   <!-- Initial prompt box (fades out after first click/tap, reappears after 10s idle) -->
-  <div id="hint">Tap, hold, and drag around!</div>
+  <div id="hint">
+    <div>Tap, hold, and drag around!</div>
+    <div class="hint-sub">Double tap for a shockwave!</div>
+  </div>
 
   <script>
     (function () {
       'use strict';
 
       // =========================================================================
-      // 1. CANVAS & HIGH-DPI SETUP
+      // 1. PROCEDURAL SYNTHWAVE MUSIC & CHIPTUNE SFX ENGINE (INITIALIZED FIRST)
+      //    - Smooth initial 2.2s fade-up when music first begins playing
+      //    - Idle: steady, groovy 8th-note outrun bass, arpeggio & chord pads
+      //    - Mouse held: smoothly fades in (~1.2s) a rhythmic syncopated
+      //      16th-note overdrive bassline, balanced 80s toms, gated snare, and a
+      //      whooshing breezy synth instrument sitting slightly below main synths
+      //    - Double-tap shockwave: extended (~2.0s) crunchy 8-bit chiptune
+      //      explosion SFX with spacious tunnel reverb, balanced under music
+      // =========================================================================
+      const SynthwaveAudio = (function () {
+        let audioCtx = null;
+        let masterGain = null;
+        let synthBus = null;
+        let overdriveFadeGain = null;
+        let sfxBus = null;
+        let sfxReverbNode = null;
+        let sfxReverbWet = null;
+        let arpDelay = null;
+        let noiseBuffer = null;
+        let chipExplosionBuffer = null;
+        let bitcrushCurve = null;
+
+        // Whooshing breezy synth nodes (active while mouse is held)
+        let breezeFilter1 = null;
+        let breezeFilter2 = null;
+        let breezeLfo1 = null;
+        let breezeOsc1 = null;
+        let breezeOsc2 = null;
+
+        let isStarted = false;
+        let isMuted = false;
+        let hasFadedIn = false;
+        let schedulerId = null;
+        let autoplayRetryId = null;
+        let currentStep = 0;
+        let nextNoteTime = 0;
+        let speedIntensity = 0;
+        let overdriveMix = 0;
+        let wasRunning = false;
+
+        // 116 BPM classic synthwave/outrun groove
+        const BPM = 116;
+        const SIXTEENTH_DUR = 60 / BPM / 4;
+        const LOOKAHEAD_SEC = 0.12;
+
+        // Master volume & fade timings
+        const MASTER_VOLUME = 0.66;
+        const INITIAL_FADE_IN_SEC = 2.2;
+        const OVERDRIVE_FADE_IN_SEC = 1.2;
+        const OVERDRIVE_FADE_OUT_SEC = 1.25;
+
+        // 4-bar chord progression: Am -> F -> C -> G
+        const PROGRESSION = [
+          { bass: 55.00, pad: [220.00, 261.63, 329.63], arp: [220.00, 261.63, 329.63, 440.00, 329.63, 261.63, 329.63, 392.00] }, // Am
+          { bass: 43.65, pad: [174.61, 220.00, 261.63], arp: [174.61, 220.00, 261.63, 349.23, 261.63, 220.00, 261.63, 329.63] }, // F
+          { bass: 65.41, pad: [261.63, 329.63, 392.00], arp: [261.63, 329.63, 392.00, 523.25, 392.00, 329.63, 392.00, 493.88] }, // C
+          { bass: 49.00, pad: [196.00, 246.94, 293.66], arp: [196.00, 246.94, 293.66, 392.00, 293.66, 246.94, 293.66, 329.63] }  // G
+        ];
+
+        // Idle bass: relaxed, pumping 8th-note synthwave groove (0 = rest, 1 = root, 2 = octave, 1.5 = fifth)
+        const IDLE_BASS_GROOVE = [
+          1,   0, 2,   0,  1,   0, 1.5, 0,
+          1,   0, 2,   0,  1,   0, 1.5, 2
+        ];
+
+        // Overdrive bass: punchy, syncopated 16th-note outrun groove with rhythmic pockets/rests
+        const OVERDRIVE_BASS_GROOVE = [
+          1,   1, 0,   2,  1,   0, 1,   1.5,
+          1,   1, 0,   2,  1, 1.5, 2,   0
+        ];
+
+        // 1.1s white noise buffer (shared by snare & tom transients)
+        function createNoiseBuffer(context) {
+          const length = Math.floor(context.sampleRate * 1.1);
+          const buffer = context.createBuffer(1, length, context.sampleRate);
+          const data = buffer.getChannelData(0);
+          for (let i = 0; i < length; i++) {
+            data[i] = Math.random() * 2 - 1;
+          }
+          return buffer;
+        }
+
+        // Procedural stereo reverb impulse response (2.4s cavernous Tron tunnel tail)
+        function createReverbImpulse(context, durationSec, decayRate) {
+          const length = Math.floor(context.sampleRate * durationSec);
+          const impulse = context.createBuffer(2, length, context.sampleRate);
+          for (let ch = 0; ch < 2; ch++) {
+            const data = impulse.getChannelData(ch);
+            let lpState = 0;
+            for (let i = 0; i < length; i++) {
+              const t = i / length;
+              const env = Math.pow(1 - t, decayRate) * Math.min(1, i / (context.sampleRate * 0.015));
+              const white = Math.random() * 2 - 1;
+              const coeff = 0.22 + (1 - t) * 0.48;
+              lpState = lpState + coeff * (white - lpState);
+              data[i] = lpState * env;
+            }
+          }
+          return impulse;
+        }
+
+        // Authentic 2.2s NES/Arcade LFSR-style stepped bitcrushed noise buffer for chiptune explosions
+        function createChipExplosionBuffer(context) {
+          const duration = 2.2;
+          const length = Math.floor(context.sampleRate * duration);
+          const buffer = context.createBuffer(1, length, context.sampleRate);
+          const data = buffer.getChannelData(0);
+
+          let lfsr = 0x5ACE;
+          let sampleHold = 0;
+          let counter = 0;
+
+          for (let i = 0; i < length; i++) {
+            const progress = i / length;
+            const steppedProgress = Math.floor(progress * 14) / 14;
+            const holdPeriod = Math.floor(6 + Math.pow(steppedProgress, 1.65) * 68);
+
+            if (counter <= 0) {
+              const bit = ((lfsr >> 0) ^ (lfsr >> 1)) & 1;
+              lfsr = (lfsr >> 1) | (bit << 14);
+              const raw = (lfsr & 1) ? 1 : -1;
+              const grit = (((lfsr >> 2) & 7) / 7) * 0.55 + 0.45;
+              sampleHold = raw * grit;
+              counter = holdPeriod;
+            }
+            counter--;
+            data[i] = sampleHold;
+          }
+          return buffer;
+        }
+
+        // Coarse 4-bit staircase waveshaper curve for crunchy chiptune distortion
+        function createBitcrushCurve(steps) {
+          const n = 2048;
+          const curve = new Float32Array(n);
+          for (let i = 0; i < n; i++) {
+            const x = (i * 2) / n - 1;
+            curve[i] = Math.round(x * steps) / steps;
+          }
+          return curve;
+        }
+
+        // Smooth, warm pink noise buffer (4 seconds looping) for the breezy whoosh synth
+        function createPinkNoiseBuffer(context) {
+          const length = Math.floor(context.sampleRate * 4.0);
+          const buffer = context.createBuffer(1, length, context.sampleRate);
+          const data = buffer.getChannelData(0);
+          let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0;
+          for (let i = 0; i < length; i++) {
+            const white = Math.random() * 2 - 1;
+            b0 = 0.99886 * b0 + white * 0.0555179;
+            b1 = 0.99332 * b1 + white * 0.0750759;
+            b2 = 0.96900 * b2 + white * 0.1538520;
+            b3 = 0.86650 * b3 + white * 0.3104856;
+            b4 = 0.55000 * b4 + white * 0.5329522;
+            b5 = -0.7616 * b5 - white * 0.0168980;
+            data[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362) * 0.09;
+            b6 = white * 0.115926;
+          }
+          return buffer;
+        }
+
+        // Continuous whooshing breezy synth instrument (routed through overdriveFadeGain)
+        function setupBreezySynth() {
+          const breezeBus = audioCtx.createGain();
+          breezeBus.gain.value = 0.22;
+          breezeBus.connect(overdriveFadeGain);
+
+          // Layer A: Dual sweeping resonant bandpass airflows for organic wind/whoosh movement
+          const pinkSrc = audioCtx.createBufferSource();
+          pinkSrc.buffer = createPinkNoiseBuffer(audioCtx);
+          pinkSrc.loop = true;
+
+          breezeFilter1 = audioCtx.createBiquadFilter();
+          breezeFilter1.type = 'bandpass';
+          breezeFilter1.frequency.value = 460;
+          breezeFilter1.Q.value = 2.3;
+
+          breezeFilter2 = audioCtx.createBiquadFilter();
+          breezeFilter2.type = 'bandpass';
+          breezeFilter2.frequency.value = 1050;
+          breezeFilter2.Q.value = 3.0;
+
+          breezeLfo1 = audioCtx.createOscillator();
+          const lfo1Depth = audioCtx.createGain();
+          breezeLfo1.type = 'sine';
+          breezeLfo1.frequency.value = 0.36;
+          lfo1Depth.gain.value = 230;
+          breezeLfo1.connect(lfo1Depth);
+          lfo1Depth.connect(breezeFilter1.frequency);
+
+          const breezeLfo2 = audioCtx.createOscillator();
+          const lfo2Depth = audioCtx.createGain();
+          breezeLfo2.type = 'sine';
+          breezeLfo2.frequency.value = 0.21;
+          lfo2Depth.gain.value = 380;
+          breezeLfo2.connect(lfo2Depth);
+          lfo2Depth.connect(breezeFilter2.frequency);
+
+          const airGain1 = audioCtx.createGain();
+          airGain1.gain.value = 0.65;
+          const airGain2 = audioCtx.createGain();
+          airGain2.gain.value = 0.34;
+
+          pinkSrc.connect(breezeFilter1);
+          pinkSrc.connect(breezeFilter2);
+          breezeFilter1.connect(airGain1);
+          breezeFilter2.connect(airGain2);
+          airGain1.connect(breezeBus);
+          airGain2.connect(breezeBus);
+
+          // Layer B: Soft, airy harmonic synth whisper that tracks the chord progression
+          breezeOsc1 = audioCtx.createOscillator();
+          breezeOsc2 = audioCtx.createOscillator();
+          breezeOsc1.type = 'sine';
+          breezeOsc2.type = 'triangle';
+          breezeOsc1.frequency.value = PROGRESSION[0].pad[0] * 2;
+          breezeOsc2.frequency.value = PROGRESSION[0].pad[2] * 2;
+
+          const toneFilter = audioCtx.createBiquadFilter();
+          toneFilter.type = 'lowpass';
+          toneFilter.frequency.value = 1450;
+          toneFilter.Q.value = 1.2;
+
+          const toneGain = audioCtx.createGain();
+          toneGain.gain.value = 0.14;
+          const breathLfo = audioCtx.createOscillator();
+          const breathDepth = audioCtx.createGain();
+          breathLfo.type = 'sine';
+          breathLfo.frequency.value = 0.29;
+          breathDepth.gain.value = 0.06;
+          breathLfo.connect(breathDepth);
+          breathDepth.connect(toneGain.gain);
+
+          breezeOsc1.connect(toneFilter);
+          breezeOsc2.connect(toneFilter);
+          toneFilter.connect(toneGain);
+          toneGain.connect(breezeBus);
+
+          const startAt = audioCtx.currentTime;
+          pinkSrc.start(startAt);
+          breezeLfo1.start(startAt);
+          breezeLfo2.start(startAt);
+          breathLfo.start(startAt);
+          breezeOsc1.start(startAt);
+          breezeOsc2.start(startAt);
+        }
+
+        // Trigger the smooth initial fade-up the first moment audio actually runs
+        function onAudioRunning() {
+          if (!audioCtx || audioCtx.state !== 'running') return;
+
+          if (!hasFadedIn) {
+            hasFadedIn = true;
+            if (!isMuted && masterGain) {
+              const now = audioCtx.currentTime;
+              masterGain.gain.cancelScheduledValues(now);
+              masterGain.gain.setValueAtTime(0.0001, now);
+              masterGain.gain.linearRampToValueAtTime(MASTER_VOLUME, now + INITIAL_FADE_IN_SEC);
+            }
+          }
+
+          if (!wasRunning) {
+            wasRunning = true;
+            nextNoteTime = audioCtx.currentTime;
+            scheduleLoop();
+          }
+
+          if (autoplayRetryId) {
+            clearInterval(autoplayRetryId);
+            autoplayRetryId = null;
+          }
+        }
+
+        function resumeIfSuspended() {
+          if (!audioCtx) return;
+          if (audioCtx.state === 'suspended') {
+            audioCtx.resume().then(() => {
+              onAudioRunning();
+            }).catch(() => {});
+          } else if (audioCtx.state === 'running') {
+            onAudioRunning();
+          }
+        }
+
+        function init() {
+          if (isStarted) {
+            resumeIfSuspended();
+            return;
+          }
+
+          try {
+            const AudioCtx = window.AudioContext || window.webkitAudioContext;
+            if (!AudioCtx) return;
+
+            audioCtx = new AudioCtx({ latencyHint: 'interactive' });
+
+            // Master bus with gentle compression so synths, breezy whoosh, drums & SFX glue cleanly
+            const compressor = audioCtx.createDynamicsCompressor();
+            compressor.threshold.value = -14;
+            compressor.knee.value = 18;
+            compressor.ratio.value = 4;
+            compressor.attack.value = 0.005;
+            compressor.release.value = 0.16;
+
+            // Start master silent so the music always fades up smoothly when playback begins
+            masterGain = audioCtx.createGain();
+            masterGain.gain.value = 0.0001;
+
+            synthBus = audioCtx.createGain();
+            synthBus.gain.value = 0.8;
+
+            // Overdrive bus (drums + syncopated overdrive bassline + breezy whoosh synth) starts silent while idle
+            overdriveFadeGain = audioCtx.createGain();
+            overdriveFadeGain.gain.value = 0.0;
+
+            // Dedicated SFX bus raised slightly while staying comfortably below the music level
+            sfxBus = audioCtx.createGain();
+            sfxBus.gain.value = 0.33;
+
+            // Lush stereo tunnel reverb for the shockwave chiptune explosion
+            sfxReverbNode = audioCtx.createConvolver();
+            sfxReverbNode.buffer = createReverbImpulse(audioCtx, 2.4, 2.6);
+
+            const sfxReverbFilter = audioCtx.createBiquadFilter();
+            sfxReverbFilter.type = 'lowpass';
+            sfxReverbFilter.frequency.value = 2600;
+
+            sfxReverbWet = audioCtx.createGain();
+            sfxReverbWet.gain.value = 0.62;
+
+            sfxReverbNode.connect(sfxReverbFilter);
+            sfxReverbFilter.connect(sfxReverbWet);
+            sfxReverbWet.connect(sfxBus);
+
+            // Warm 80s dotted-8th echo delay for the synth arpeggio
+            arpDelay = audioCtx.createDelay(1.0);
+            arpDelay.delayTime.value = SIXTEENTH_DUR * 3;
+            const delayFeedback = audioCtx.createGain();
+            delayFeedback.gain.value = 0.34;
+            const delayFilter = audioCtx.createBiquadFilter();
+            delayFilter.type = 'lowpass';
+            delayFilter.frequency.value = 2100;
+
+            arpDelay.connect(delayFilter);
+            delayFilter.connect(delayFeedback);
+            delayFeedback.connect(arpDelay);
+            delayFilter.connect(synthBus);
+
+            synthBus.connect(compressor);
+            overdriveFadeGain.connect(compressor);
+            sfxBus.connect(compressor);
+            compressor.connect(masterGain);
+            masterGain.connect(audioCtx.destination);
+
+            noiseBuffer = createNoiseBuffer(audioCtx);
+            chipExplosionBuffer = createChipExplosionBuffer(audioCtx);
+            bitcrushCurve = createBitcrushCurve(5);
+            setupBreezySynth();
+
+            isStarted = true;
+            currentStep = 0;
+            nextNoteTime = audioCtx.currentTime;
+
+            audioCtx.onstatechange = () => {
+              onAudioRunning();
+            };
+
+            resumeIfSuspended();
+            if (audioCtx.state === 'running') {
+              onAudioRunning();
+            } else {
+              let retries = 0;
+              autoplayRetryId = window.setInterval(() => {
+                retries++;
+                if (!audioCtx || audioCtx.state === 'running' || retries > 30) {
+                  clearInterval(autoplayRetryId);
+                  autoplayRetryId = null;
+                  return;
+                }
+                resumeIfSuspended();
+              }, 100);
+            }
+
+            schedulerId = window.setInterval(scheduleLoop, 20);
+          } catch (err) {
+            // Gracefully degrade if Web Audio is unavailable
+          }
+        }
+
+        // Extended (~2.0s) Crunchy 8-Bit Chiptune Explosion SFX with Tunnel Reverb
+        function playShockwaveExplosion() {
+          if (!isStarted || !audioCtx || !sfxBus || isMuted) return;
+          if (audioCtx.state !== 'running') {
+            resumeIfSuspended();
+            return;
+          }
+
+          const now = audioCtx.currentTime;
+
+          const crusher = audioCtx.createWaveShaper();
+          crusher.curve = bitcrushCurve;
+          crusher.oversample = 'none';
+
+          // Dry + wet tunnel reverb routing
+          const chipDry = audioCtx.createGain();
+          chipDry.gain.value = 0.68;
+          crusher.connect(chipDry);
+          chipDry.connect(sfxBus);
+
+          if (sfxReverbNode) {
+            crusher.connect(sfxReverbNode);
+          }
+
+          // Layer 1: Primary 2.05s stepped LFSR chiptune noise explosion
+          const chipNoiseSrc = audioCtx.createBufferSource();
+          chipNoiseSrc.buffer = chipExplosionBuffer;
+
+          const noiseFilter = audioCtx.createBiquadFilter();
+          noiseFilter.type = 'lowpass';
+          noiseFilter.Q.value = 2.6;
+          noiseFilter.frequency.setValueAtTime(4200, now);
+          noiseFilter.frequency.setValueAtTime(2400, now + 0.14);
+          noiseFilter.frequency.setValueAtTime(1550, now + 0.36);
+          noiseFilter.frequency.setValueAtTime(980, now + 0.72);
+          noiseFilter.frequency.setValueAtTime(620, now + 1.15);
+          noiseFilter.frequency.exponentialRampToValueAtTime(260, now + 2.02);
+
+          const noiseGain = audioCtx.createGain();
+          noiseGain.gain.setValueAtTime(0.001, now);
+          noiseGain.gain.linearRampToValueAtTime(0.42, now + 0.008);
+          noiseGain.gain.setValueAtTime(0.36, now + 0.12);
+          noiseGain.gain.setValueAtTime(0.29, now + 0.30);
+          noiseGain.gain.setValueAtTime(0.22, now + 0.58);
+          noiseGain.gain.setValueAtTime(0.16, now + 0.92);
+          noiseGain.gain.setValueAtTime(0.10, now + 1.30);
+          noiseGain.gain.setValueAtTime(0.05, now + 1.65);
+          noiseGain.gain.exponentialRampToValueAtTime(0.001, now + 2.08);
+
+          const crackleLfo = audioCtx.createOscillator();
+          const crackleDepth = audioCtx.createGain();
+          crackleLfo.type = 'square';
+          crackleLfo.frequency.setValueAtTime(44, now);
+          crackleLfo.frequency.setValueAtTime(28, now + 0.45);
+          crackleLfo.frequency.setValueAtTime(18, now + 1.0);
+          crackleLfo.frequency.setValueAtTime(11, now + 1.5);
+          crackleDepth.gain.setValueAtTime(0.12, now);
+          crackleDepth.gain.exponentialRampToValueAtTime(0.012, now + 1.95);
+          crackleLfo.connect(crackleDepth);
+          crackleDepth.connect(noiseGain.gain);
+
+          chipNoiseSrc.connect(noiseFilter);
+          noiseFilter.connect(noiseGain);
+          noiseGain.connect(crusher);
+
+          chipNoiseSrc.start(now);
+          chipNoiseSrc.stop(now + 2.12);
+          crackleLfo.start(now);
+          crackleLfo.stop(now + 2.10);
+
+          // Layer 2: Stepped 8-bit square-wave pitch-staircase boom
+          const sqOsc = audioCtx.createOscillator();
+          const sqGain = audioCtx.createGain();
+          sqOsc.type = 'square';
+
+          const dropFreqs = [340, 270, 210, 165, 130, 102, 82, 66, 54, 46, 39, 34];
+          for (let i = 0; i < dropFreqs.length; i++) {
+            sqOsc.frequency.setValueAtTime(dropFreqs[i], now + i * 0.085);
+          }
+
+          sqGain.gain.setValueAtTime(0.001, now);
+          sqGain.gain.linearRampToValueAtTime(0.24, now + 0.006);
+          sqGain.gain.setValueAtTime(0.19, now + 0.22);
+          sqGain.gain.setValueAtTime(0.12, now + 0.55);
+          sqGain.gain.setValueAtTime(0.06, now + 0.92);
+          sqGain.gain.exponentialRampToValueAtTime(0.001, now + 1.35);
+
+          sqOsc.connect(sqGain);
+          sqGain.connect(crusher);
+
+          sqOsc.start(now);
+          sqOsc.stop(now + 1.40);
+
+          // Layer 3: Crunchy 8-bit arpeggiated shatter chirp at impact
+          const arpOsc = audioCtx.createOscillator();
+          const arpGain = audioCtx.createGain();
+          arpOsc.type = 'square';
+
+          const chirpNotes = [880, 622, 440, 740, 311, 220, 370, 155, 110, 82];
+          for (let i = 0; i < chirpNotes.length; i++) {
+            arpOsc.frequency.setValueAtTime(chirpNotes[i], now + i * 0.036);
+          }
+
+          arpGain.gain.setValueAtTime(0.001, now);
+          arpGain.gain.linearRampToValueAtTime(0.18, now + 0.005);
+          arpGain.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
+
+          arpOsc.connect(arpGain);
+          arpGain.connect(crusher);
+
+          arpOsc.start(now);
+          arpOsc.stop(now + 0.45);
+        }
+
+        // Idle synthwave bass: warm, pumping 8th-note groove
+        function playIdleBass(time, freq, accent) {
+          const dur = SIXTEENTH_DUR * 1.75;
+          const osc1 = audioCtx.createOscillator();
+          const osc2 = audioCtx.createOscillator();
+          const filter = audioCtx.createBiquadFilter();
+          const gain = audioCtx.createGain();
+
+          osc1.type = 'sawtooth';
+          osc2.type = 'sawtooth';
+          osc1.frequency.setValueAtTime(freq, time);
+          osc2.frequency.setValueAtTime(freq * 1.004, time);
+
+          const baseCutoff = 210 + speedIntensity * 180;
+          const peakCutoff = (accent ? 980 : 680) + speedIntensity * 380;
+
+          filter.type = 'lowpass';
+          filter.Q.value = 2.6;
+          filter.frequency.setValueAtTime(peakCutoff, time);
+          filter.frequency.exponentialRampToValueAtTime(baseCutoff, time + dur * 0.8);
+
+          const vol = accent ? 0.21 : 0.15;
+          gain.gain.setValueAtTime(0.0001, time);
+          gain.gain.linearRampToValueAtTime(vol, time + 0.009);
+          gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
+
+          osc1.connect(filter);
+          osc2.connect(filter);
+          filter.connect(gain);
+          gain.connect(synthBus);
+
+          osc1.start(time);
+          osc2.start(time);
+          osc1.stop(time + dur + 0.01);
+          osc2.stop(time + dur + 0.01);
+        }
+
+        // Overdrive bassline: rhythmic, punchy 16th-note syncopated synthwave groove
+        function playOverdriveBass(time, freq, accent, longGate) {
+          const dur = SIXTEENTH_DUR * (longGate ? 1.15 : 0.72);
+          const oscSaw = audioCtx.createOscillator();
+          const oscSub = audioCtx.createOscillator();
+          const filter = audioCtx.createBiquadFilter();
+          const gain = audioCtx.createGain();
+
+          oscSaw.type = 'sawtooth';
+          oscSub.type = 'square';
+          oscSaw.frequency.setValueAtTime(freq, time);
+          oscSub.frequency.setValueAtTime(freq * 0.5, time);
+
+          const peakFreq = (accent ? 2100 : 1450) + speedIntensity * 850;
+          const endFreq = 260 + speedIntensity * 180;
+
+          filter.type = 'lowpass';
+          filter.Q.value = 4.2;
+          filter.frequency.setValueAtTime(peakFreq, time);
+          filter.frequency.exponentialRampToValueAtTime(endFreq, time + dur * 0.85);
+
+          const vol = accent ? 0.27 : 0.19;
+          gain.gain.setValueAtTime(0.0001, time);
+          gain.gain.linearRampToValueAtTime(vol, time + 0.005);
+          gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
+
+          oscSaw.connect(filter);
+          oscSub.connect(filter);
+          filter.connect(gain);
+          gain.connect(overdriveFadeGain);
+
+          oscSaw.start(time);
+          oscSub.start(time);
+          oscSaw.stop(time + dur + 0.01);
+          oscSub.stop(time + dur + 0.01);
+        }
+
+        // Shimmering 80s synth arpeggio pluck
+        function playArp(time, freq) {
+          const osc = audioCtx.createOscillator();
+          const filter = audioCtx.createBiquadFilter();
+          const gain = audioCtx.createGain();
+
+          osc.type = 'sawtooth';
+          osc.frequency.setValueAtTime(freq, time);
+
+          filter.type = 'lowpass';
+          filter.Q.value = 2.0;
+          filter.frequency.setValueAtTime(2200 + speedIntensity * 1300, time);
+          filter.frequency.exponentialRampToValueAtTime(620, time + SIXTEENTH_DUR * 1.6);
+
+          gain.gain.setValueAtTime(0.0001, time);
+          gain.gain.linearRampToValueAtTime(0.072, time + 0.01);
+          gain.gain.exponentialRampToValueAtTime(0.0008, time + SIXTEENTH_DUR * 1.7);
+
+          osc.connect(filter);
+          filter.connect(gain);
+          gain.connect(synthBus);
+          gain.connect(arpDelay);
+
+          osc.start(time);
+          osc.stop(time + SIXTEENTH_DUR * 1.8);
+        }
+
+        // Lush detuned synthwave chord pad (triggered on bar downbeat)
+        function playPad(time, notes) {
+          const barDur = SIXTEENTH_DUR * 16;
+          const filter = audioCtx.createBiquadFilter();
+          const gain = audioCtx.createGain();
+
+          filter.type = 'lowpass';
+          filter.Q.value = 0.8;
+          filter.frequency.setValueAtTime(720 + speedIntensity * 380, time);
+          filter.frequency.linearRampToValueAtTime(1150 + speedIntensity * 450, time + barDur * 0.5);
+          filter.frequency.linearRampToValueAtTime(680, time + barDur);
+
+          gain.gain.setValueAtTime(0.0001, time);
+          gain.gain.linearRampToValueAtTime(0.07, time + 0.12);
+          gain.gain.setValueAtTime(0.07, time + barDur - 0.3);
+          gain.gain.linearRampToValueAtTime(0.0001, time + barDur);
+
+          filter.connect(gain);
+          gain.connect(synthBus);
+
+          for (let i = 0; i < notes.length; i++) {
+            const oscA = audioCtx.createOscillator();
+            const oscB = audioCtx.createOscillator();
+            oscA.type = 'sawtooth';
+            oscB.type = 'triangle';
+            oscA.frequency.setValueAtTime(notes[i] * 0.997, time);
+            oscB.frequency.setValueAtTime(notes[i] * 1.003, time);
+            oscA.connect(filter);
+            oscB.connect(filter);
+            oscA.start(time);
+            oscB.start(time);
+            oscA.stop(time + barDur + 0.04);
+            oscB.stop(time + barDur + 0.04);
+          }
+        }
+
+        // Deeper, Lower-Pitched & Lower-Volume 80s Gated Snare
+        function playSnare(time, velocity) {
+          const noise = audioCtx.createBufferSource();
+          noise.buffer = noiseBuffer;
+
+          const hp = audioCtx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.setValueAtTime(560, time);
+
+          const lp = audioCtx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.setValueAtTime(3200, time);
+
+          const noiseGain = audioCtx.createGain();
+          noiseGain.gain.setValueAtTime(0.001, time);
+          noiseGain.gain.linearRampToValueAtTime(0.15 * velocity, time + 0.004);
+          noiseGain.gain.setValueAtTime(0.09 * velocity, time + 0.12);
+          noiseGain.gain.exponentialRampToValueAtTime(0.001, time + 0.23);
+
+          noise.connect(hp);
+          hp.connect(lp);
+          lp.connect(noiseGain);
+          noiseGain.connect(overdriveFadeGain);
+
+          noise.start(time);
+          noise.stop(time + 0.25);
+
+          // Lower-pitched snare body (152 Hz -> 74 Hz)
+          const bodyOsc = audioCtx.createOscillator();
+          const bodyGain = audioCtx.createGain();
+          bodyOsc.type = 'triangle';
+          bodyOsc.frequency.setValueAtTime(152, time);
+          bodyOsc.frequency.exponentialRampToValueAtTime(74, time + 0.095);
+
+          bodyGain.gain.setValueAtTime(0.13 * velocity, time);
+          bodyGain.gain.exponentialRampToValueAtTime(0.001, time + 0.12);
+
+          bodyOsc.connect(bodyGain);
+          bodyGain.connect(overdriveFadeGain);
+
+          bodyOsc.start(time);
+          bodyOsc.stop(time + 0.14);
+        }
+
+        // 80s Simmons/LinnDrum-Style Pitched Synth Toms (lowered slightly for balanced mix)
+        function playTom(time, startFreq, endFreq, velocity, decay) {
+          // 1. Resonant body sweep
+          const bodyOsc = audioCtx.createOscillator();
+          const bodyGain = audioCtx.createGain();
+
+          bodyOsc.type = 'sine';
+          bodyOsc.frequency.setValueAtTime(startFreq, time);
+          bodyOsc.frequency.exponentialRampToValueAtTime(endFreq, time + decay * 0.65);
+
+          bodyGain.gain.setValueAtTime(0.001, time);
+          bodyGain.gain.linearRampToValueAtTime(0.50 * velocity, time + 0.004);
+          bodyGain.gain.exponentialRampToValueAtTime(0.001, time + decay);
+
+          bodyOsc.connect(bodyGain);
+          bodyGain.connect(overdriveFadeGain);
+
+          bodyOsc.start(time);
+          bodyOsc.stop(time + decay + 0.02);
+
+          // 2. Midrange harmonic overtone oscillator
+          const overtoneOsc = audioCtx.createOscillator();
+          const overtoneFilter = audioCtx.createBiquadFilter();
+          const overtoneGain = audioCtx.createGain();
+
+          overtoneOsc.type = 'triangle';
+          overtoneOsc.frequency.setValueAtTime(startFreq * 1.5, time);
+          overtoneOsc.frequency.exponentialRampToValueAtTime(endFreq * 1.5, time + decay * 0.55);
+
+          overtoneFilter.type = 'bandpass';
+          overtoneFilter.frequency.setValueAtTime(startFreq * 1.8, time);
+          overtoneFilter.Q.value = 1.2;
+
+          overtoneGain.gain.setValueAtTime(0.001, time);
+          overtoneGain.gain.linearRampToValueAtTime(0.25 * velocity, time + 0.003);
+          overtoneGain.gain.exponentialRampToValueAtTime(0.001, time + decay * 0.72);
+
+          overtoneOsc.connect(overtoneFilter);
+          overtoneFilter.connect(overtoneGain);
+          overtoneGain.connect(overdriveFadeGain);
+
+          overtoneOsc.start(time);
+          overtoneOsc.stop(time + decay + 0.02);
+
+          // 3. Crisp 80s drumhead stick-attack transient
+          const clickNoise = audioCtx.createBufferSource();
+          clickNoise.buffer = noiseBuffer;
+          const bp = audioCtx.createBiquadFilter();
+          bp.type = 'bandpass';
+          bp.frequency.setValueAtTime(Math.min(4200, startFreq * 5.0), time);
+          bp.Q.value = 1.4;
+
+          const clickGain = audioCtx.createGain();
+          clickGain.gain.setValueAtTime(0.21 * velocity, time);
+          clickGain.gain.exponentialRampToValueAtTime(0.001, time + 0.04);
+
+          clickNoise.connect(bp);
+          bp.connect(clickGain);
+          clickGain.connect(overdriveFadeGain);
+
+          clickNoise.start(time);
+          clickNoise.stop(time + 0.05);
+        }
+
+        function scheduleStep(step, time) {
+          const bar = Math.floor(step / 16) % PROGRESSION.length;
+          const stepInBar = step % 16;
+          const chord = PROGRESSION[bar];
+
+          // --- IDLE SYNTHS (Always active) ---
+          const idleMult = IDLE_BASS_GROOVE[stepInBar];
+          if (idleMult > 0) {
+            const accent = stepInBar === 0 || stepInBar === 8 || stepInBar === 14;
+            playIdleBass(time, chord.bass * idleMult, accent);
+          }
+
+          if (stepInBar % 2 === 0) {
+            const arpNote = chord.arp[(stepInBar / 2) % chord.arp.length];
+            playArp(time, arpNote);
+          }
+
+          if (stepInBar === 0) {
+            playPad(time, chord.pad);
+            if (breezeOsc1 && breezeOsc2) {
+              breezeOsc1.frequency.setTargetAtTime(chord.pad[0] * 2, time, 0.25);
+              breezeOsc2.frequency.setTargetAtTime(chord.pad[2] * 2, time, 0.25);
+            }
+          }
+
+          // --- OVERDRIVE LAYER (Fades in over ~1.2s on hold, fades out over ~1.25s on release) ---
+          const odMult = OVERDRIVE_BASS_GROOVE[stepInBar];
+          if (odMult > 0) {
+            const isAccent = stepInBar === 0 || stepInBar === 3 || stepInBar === 8 || stepInBar === 11;
+            const nextStepRest = OVERDRIVE_BASS_GROOVE[(stepInBar + 1) % 16] === 0;
+            playOverdriveBass(time, chord.bass * 2 * odMult, isAccent, nextStepRest);
+          }
+
+          // Driving 80s synthwave tom groove locked to the bass pocket
+          if (stepInBar === 0 || stepInBar === 8) {
+            playTom(time, 185, 76, 1.0, 0.28);
+          } else if (stepInBar === 3) {
+            playTom(time, 295, 132, 0.85, 0.22);
+          } else if (stepInBar === 6) {
+            playTom(time, 240, 108, 0.9, 0.23);
+          } else if (stepInBar === 10) {
+            playTom(time, 275, 122, 0.88, 0.22);
+          } else if (stepInBar === 11) {
+            playTom(time, 225, 100, 0.82, 0.20);
+          }
+
+          // Lower-pitched, lower-volume gated snare on beats 2 & 4
+          if (stepInBar === 4 || stepInBar === 12) {
+            playSnare(time, 1.0);
+          }
+
+          // Cascading 80s tom fills at the end of every bar
+          if (bar === 3) {
+            if (stepInBar === 12) {
+              playTom(time, 370, 180, 0.92, 0.19);
+            } else if (stepInBar === 13) {
+              playTom(time, 305, 145, 0.95, 0.19);
+            } else if (stepInBar === 14) {
+              playTom(time, 245, 114, 0.98, 0.21);
+            } else if (stepInBar === 15) {
+              playTom(time, 185, 78, 1.05, 0.28);
+            }
+          } else if (stepInBar === 14) {
+            playTom(time, 325, 152, 0.9, 0.20);
+          } else if (stepInBar === 15) {
+            playTom(time, 235, 104, 0.95, 0.24);
+          }
+        }
+
+        function scheduleLoop() {
+          if (!audioCtx || audioCtx.state !== 'running') return;
+
+          if (nextNoteTime < audioCtx.currentTime - 0.3) {
+            nextNoteTime = audioCtx.currentTime;
+          }
+
+          while (nextNoteTime < audioCtx.currentTime + LOOKAHEAD_SEC) {
+            scheduleStep(currentStep, nextNoteTime);
+            nextNoteTime += SIXTEENTH_DUR;
+            currentStep = (currentStep + 1) % (PROGRESSION.length * 16);
+          }
+        }
+
+        // Smooth fade for drums, groovy overdrive bassline, and whooshing breezy synth
+        function update(isHolding, speedNorm, dt) {
+          speedIntensity = speedNorm;
+          if (!isStarted || !audioCtx || !overdriveFadeGain) return;
+
+          if (isHolding) {
+            overdriveMix = Math.min(1, overdriveMix + dt / OVERDRIVE_FADE_IN_SEC);
+          } else {
+            overdriveMix = Math.max(0, overdriveMix - dt / OVERDRIVE_FADE_OUT_SEC);
+          }
+
+          const shapedMix = overdriveMix * overdriveMix * (3 - 2 * overdriveMix);
+          const targetGain = shapedMix * 1.05;
+          const now = audioCtx.currentTime;
+          overdriveFadeGain.gain.setTargetAtTime(targetGain, now, 0.02);
+
+          if (breezeFilter1 && breezeFilter2 && breezeLfo1) {
+            breezeFilter1.frequency.setTargetAtTime(420 + speedNorm * 580, now, 0.14);
+            breezeFilter2.frequency.setTargetAtTime(980 + speedNorm * 920, now, 0.14);
+            breezeLfo1.frequency.setTargetAtTime(0.36 + speedNorm * 0.48, now, 0.2);
+          }
+        }
+
+        function toggleMute() {
+          if (!masterGain || !audioCtx) return;
+          isMuted = !isMuted;
+          const now = audioCtx.currentTime;
+          masterGain.gain.cancelScheduledValues(now);
+          masterGain.gain.setTargetAtTime(isMuted ? 0.0 : MASTER_VOLUME, now, 0.04);
+        }
+
+        return { init, resumeIfSuspended, update, toggleMute, playShockwaveExplosion };
+      })();
+
+      // Boot music FIRST before anything else runs
+      SynthwaveAudio.init();
+      document.addEventListener('DOMContentLoaded', () => SynthwaveAudio.init(), { once: true });
+      window.addEventListener('pageshow', () => SynthwaveAudio.init());
+
+      // Immediate capture-phase unlock hooks if the browser's autoplay policy pauses audio until first gesture
+      const unlockAudioEvents = ['pointerdown', 'mousedown', 'touchstart', 'click', 'keydown', 'wheel'];
+      function handleAudioUnlock() {
+        SynthwaveAudio.init();
+      }
+      for (let i = 0; i < unlockAudioEvents.length; i++) {
+        window.addEventListener(unlockAudioEvents[i], handleAudioUnlock, { capture: true, passive: true });
+      }
+
+      // Optional keyboard 'M' shortcut to mute/unmute audio without adding UI clutter
+      window.addEventListener('keydown', (e) => {
+        SynthwaveAudio.init();
+        if (e.key === 'm' || e.key === 'M') {
+          SynthwaveAudio.toggleMute();
+        }
+      });
+
+      // =========================================================================
+      // 2. CANVAS & HIGH-DPI SETUP
       // =========================================================================
       const canvas = document.getElementById('tunnel-canvas');
       const ctx = canvas.getContext('2d', { alpha: false });
@@ -107,7 +1007,7 @@
       resize();
 
       // =========================================================================
-      // 2. TUNNEL GEOMETRY (WIDESCREEN BEVELED RECTANGLE, LARGE GRID SPACING)
+      // 3. TUNNEL GEOMETRY (WIDESCREEN BEVELED RECTANGLE, LARGE GRID SPACING)
       // =========================================================================
       const HALF_W = 440;        // Corridor half-width (1.6:1 widescreen aspect)
       const HALF_H = 275;        // Corridor half-height
@@ -153,76 +1053,122 @@
       const projRingsX = Array.from({ length: NUM_RINGS }, () => new Float32Array(RING_SEGMENTS));
       const projRingsY = Array.from({ length: NUM_RINGS }, () => new Float32Array(RING_SEGMENTS));
       const ringZValues = new Float32Array(NUM_RINGS);
+      const ringIntegrity = new Float32Array(NUM_RINGS);
+      const ringRepairFlash = new Float32Array(NUM_RINGS);
+      const ringWorldIndices = new Int32Array(NUM_RINGS);
+
+      // Reusable projection buffers for quad shards & loose wall polygons
+      const shardProjX = new Float32Array(4);
+      const shardProjY = new Float32Array(4);
+
+      // Fast deterministic pseudo-random hash [0, 1) for per-panel wall loosening
+      function panelHash(ringIdx, segIdx, salt) {
+        let n = Math.imul(ringIdx + 374761393, 668265263) ^ Math.imul(segIdx + 1274126177, 2246822519) ^ Math.imul(salt + 1, 3266489917);
+        n = Math.imul(n ^ (n >>> 13), 1274126177);
+        return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+      }
 
       // =========================================================================
-      // 3. SPEED, STEERING & COLOR STATE
+      // 4. SPEED, STEERING, WALL-LOOSENING, STARS & COLOR CYCLE STATE
       // =========================================================================
-      const BASE_SPEED = 420;           // Cruise speed (units/sec)
-      const MAX_SPEED = 2800;           // Full overdrive speed (units/sec)
-      const CLICK_IMPULSE = 680;        // Immediate boost kick on click
-      const RAMP_DURATION = 2.0;        // Fast, punchy 2-second hold ramp
-      const RUMBLE_RAMP_DURATION = 8.0; // Gradual 8-second build-up for rumbling movement
-      const IDLE_REAPPEAR_MS = 10000;   // Reappear prompt after 10s of inactivity
+      const BASE_SPEED = 420;            // Cruise speed (units/sec)
+      const MAX_SPEED = 2800;            // Full overdrive speed (units/sec)
+      const CLICK_IMPULSE = 680;         // Immediate boost kick on click
+      const RAMP_DURATION = 2.0;         // Fast, punchy 2-second hold ramp
+      const RUMBLE_RAMP_DURATION = 8.0;  // Gradual 8-second build-up for rumbling movement
+      const LOOSE_HOLD_THRESHOLD = 5.0;  // After 5s held: walls loosen & blue polygon stars appear
+      const LOOSE_RAMP_DURATION = 4.0;   // Smooth 4s ramp into loosened wall state
+      const COLOR_CYCLE_THRESHOLD = 8.0; // After 8s held: Red -> Yellow -> Cyan -> Green -> Red
+      const COLOR_CYCLE_SPEED = 0.85;    // Color transitions per second while held past 8s
+      const IDLE_REAPPEAR_MS = 10000;    // Reappear prompt after 10s of inactivity
 
       let isPointerDown = false;
       let holdTime = 0;
       let rumbleHoldTime = 0;
+      let totalHoldTime = 0;
+      let looseAmount = 0;
+      let starVisibility = 0;
+      let colorCycleBlend = 0;
+      let colorCyclePhase = 0;
       let clickBoost = 0;
       let currentSpeed = BASE_SPEED;
+      let worldDistance = 0;
       let tunnelOffset = 0;
       let elapsedTime = 0;
       let fovKick = 0;
       let chaosLevel = 0;
 
-      // Color blend: 0 = Tron cyan-blue, 1 = Overdrive crimson-red
+      // Double-tap / double-click detection
+      const DOUBLE_TAP_MS = 340;
+      let lastTapTime = 0;
+      let lastTapX = 0;
+      let lastTapY = 0;
+      let lastTouchTime = -1000;
+
+      // Shockwave, wall destruction & 2-second repair state
+      const REPAIR_DELAY = 2.0;               // Seconds after shatter before wall repairs
+      const REPAIR_DURATION = 0.55;           // Duration of wall reconstruction animation
+      const SHOCKWAVE_LEAD_SPEED = 3200;      // Minimum speed advantage over camera
+      const SHOCKWAVE_MAX_LEAD = MAX_Z * 2.8; // Travel far past horizon so player can never catch cutoff
+      const MAX_SHARDS = 640;
+      const shockwaves = [];
+      const ringStates = new Map();           // ringIdx -> { shatterTime, repairStart }
+      const shards = [];
+      let shockwaveFlash = 0;
+      let shockwaveShake = 0;
+
+      // Color blend: 0 = Tron cyan-blue, 1 = Overdrive crimson-red (or 8s+ color cycle)
       let redMix = 0;
       let clickRedPulse = 0;
 
-      // Smooth mouse/touch steering [-1..1]
+      // Active per-frame tunnel RGB (base neon & bright inner core)
+      let activeR = 0, activeG = 224, activeB = 255;
+      let activeCoreR = 170, activeCoreG = 248, activeCoreB = 255;
+
+      // Mouse / touch steering (-1 to +1 on X and Y)
       let targetSteerX = 0;
       let targetSteerY = 0;
-      let currentSteerX = 0;
-      let currentSteerY = 0;
+      let steerX = 0;
+      let steerY = 0;
+      let cameraRoll = 0;
 
-      // Prompt visibility & inactivity tracking
-      let hintHidden = false;
+      // Idle timer for prompt box
       let lastActivityTime = performance.now();
-
-      function markActivity() {
-        lastActivityTime = performance.now();
-      }
+      let hintVisible = true;
 
       function hideHint() {
-        if (!hintHidden) {
-          hintHidden = true;
+        if (hintVisible) {
+          hintVisible = false;
           hintEl.classList.add('faded');
         }
       }
 
       function showHint() {
-        if (hintHidden) {
-          hintHidden = false;
+        if (!hintVisible) {
+          hintVisible = true;
           hintEl.classList.remove('faded');
         }
       }
 
+      function markActivity() {
+        lastActivityTime = performance.now();
+      }
+
       // =========================================================================
-      // 4. SPARSE DOT PARTICLES (SMALL CRISP POINTS WITH SPEED TRAILS)
+      // 5. SPARSE DOT PARTICLES & BLUE POLYGON STARS (VISIBLE > 5s HELD)
       // =========================================================================
       const PARTICLE_COUNT = 48;
       const particles = [];
 
-      function resetParticle(p, randomZ) {
-        // Distribute inside the beveled rectangular cross-section
-        const px = (Math.random() * 2 - 1) * (HALF_W - 45);
-        const py = (Math.random() * 2 - 1) * (HALF_H - 35);
-        p.x = px;
-        p.y = py;
-        p.z = randomZ ? (NEAR_Z + Math.random() * (MAX_Z - NEAR_Z)) : (MAX_Z - Math.random() * 400);
-        p.speedScale = 0.85 + Math.random() * 0.45;
-        p.size = 0.8 + Math.random() * 0.9;
-        p.prevScreenX = null;
-        p.prevScreenY = null;
+      function resetParticle(p, randomDepth) {
+        p.x = (Math.random() * 2 - 1) * (HALF_W - 48);
+        p.y = (Math.random() * 2 - 1) * (HALF_H - 36);
+        p.z = randomDepth
+          ? NEAR_Z + Math.random() * (MAX_Z - NEAR_Z)
+          : MAX_Z * (0.78 + Math.random() * 0.22);
+        p.prevZ = p.z;
+        p.speedFactor = 0.85 + Math.random() * 0.45;
+        p.size = 1.0 + Math.random() * 1.1; // Small crisp point radius
       }
 
       for (let i = 0; i < PARTICLE_COUNT; i++) {
@@ -231,58 +1177,223 @@
         particles.push(p);
       }
 
-      // =========================================================================
-      // 5. TUNNEL CURVATURE & COLOR HELPERS
-      // =========================================================================
-      const curvePoint = { x: 0, y: 0 };
+      // Little 4- and 5-pointed BLUE wireframe polygon stars (appear after 5s held)
+      const STAR_COUNT = 22;
+      const polyStars = [];
 
-      function getTunnelOffsetAtZ(z, out) {
-        const depthT = z / MAX_Z;
-        const curveFactor = depthT * depthT;
-        // Subtle organic drift layered underneath responsive mouse steering
-        const swayX = Math.sin(elapsedTime * 0.55) * 0.08;
-        const swayY = Math.cos(elapsedTime * 0.42) * 0.06;
-        // Controlled high-speed turbulent buffeting ripples along the tunnel depth
-        const turbX = chaosLevel > 0.01
-          ? (Math.sin(elapsedTime * 21 + depthT * 8.5) * 0.06 + Math.cos(elapsedTime * 31 - depthT * 12) * 0.04) * chaosLevel
-          : 0;
-        const turbY = chaosLevel > 0.01
-          ? (Math.cos(elapsedTime * 24 + depthT * 9.5) * 0.06 + Math.sin(elapsedTime * 35 - depthT * 11) * 0.04) * chaosLevel
-          : 0;
-        out.x = (currentSteerX + swayX + turbX) * 1650 * curveFactor;
-        out.y = (currentSteerY + swayY + turbY) * 1050 * curveFactor;
+      function resetPolyStar(st, randomDepth) {
+        let sx = (Math.random() * 2 - 1) * (HALF_W - 55);
+        let sy = (Math.random() * 2 - 1) * (HALF_H - 42);
+        if (Math.abs(sx) < 55 && Math.abs(sy) < 40) {
+          sx += (sx >= 0 ? 75 : -75);
+        }
+        st.x = sx;
+        st.y = sy;
+        st.z = randomDepth
+          ? NEAR_Z + 120 + Math.random() * (MAX_Z - NEAR_Z - 120)
+          : MAX_Z * (0.72 + Math.random() * 0.28);
+        st.speedFactor = 0.72 + Math.random() * 0.52;
+        st.points = Math.random() < 0.55 ? 4 : 5;
+        st.outerR = 8 + Math.random() * 11;
+        st.innerR = st.outerR * (st.points === 4 ? 0.34 : 0.44);
+        st.rot = Math.random() * Math.PI * 2;
+        st.vRot = (Math.random() - 0.5) * 4.2;
       }
 
+      for (let i = 0; i < STAR_COUNT; i++) {
+        const st = {};
+        resetPolyStar(st, true);
+        polyStars.push(st);
+      }
+
+      // =========================================================================
+      // 5B. SHOCKWAVE & QUAD POLYGON SHATTER SYSTEM
+      // =========================================================================
+      function triggerShockwave() {
+        shockwaves.push({
+          worldZ: worldDistance + NEAR_Z + 10,
+          speed: currentSpeed + SHOCKWAVE_LEAD_SPEED,
+          lastHitRing: Math.floor(worldDistance / RING_SPACING)
+        });
+        shockwaveFlash = 1.0;
+        shockwaveShake = 1.0;
+        fovKick = Math.min(1.5, fovKick + 1.15);
+        clickRedPulse = 1.0;
+        SynthwaveAudio.playShockwaveExplosion();
+      }
+
+      function shatterRing(ringIdx) {
+        const existing = ringStates.get(ringIdx);
+        ringStates.set(ringIdx, {
+          shatterTime: elapsedTime,
+          repairStart: elapsedTime + REPAIR_DELAY
+        });
+
+        if (existing && elapsedTime < existing.repairStart) return;
+
+        const ringWorldZ = ringIdx * RING_SPACING;
+        const relZ = ringWorldZ - worldDistance;
+
+        if (relZ > MAX_Z * 1.35) return;
+
+        const halfDepth = RING_SPACING * 0.5;
+
+        for (let s = 0; s < RING_SEGMENTS; s++) {
+          const nextS = (s + 1) % RING_SEGMENTS;
+          const x0 = ringVertX[s];
+          const y0 = ringVertY[s];
+          const x1 = ringVertX[nextS];
+          const y1 = ringVertY[nextS];
+
+          const mx = (x0 + x1) * 0.5;
+          const my = (y0 + y1) * 0.5;
+          const len = Math.hypot(mx, my) || 1;
+          const nx = mx / len;
+          const ny = my / len;
+
+          const ax = x0 - mx, ay = y0 - my, az = -halfDepth;
+          const bx = x1 - mx, by = y1 - my, bz = -halfDepth;
+          const cxLocal = x1 - mx, cyLocal = y1 - my, czLocal = halfDepth;
+          const dx = x0 - mx, dy = y0 - my, dz = halfDepth;
+
+          const blastSpeed = 360 + Math.random() * 440;
+          const scatter = (Math.random() - 0.5) * 200;
+
+          if (shards.length >= MAX_SHARDS) {
+            shards.shift();
+          }
+
+          shards.push({
+            x: mx,
+            y: my,
+            worldZ: ringWorldZ,
+            nx: nx,
+            ny: ny,
+            vx: nx * blastSpeed - ny * scatter,
+            vy: ny * blastSpeed + nx * scatter,
+            vz: 260 + Math.random() * 520,
+            verts: [
+              [ax, ay, az],
+              [bx, by, bz],
+              [cxLocal, cyLocal, czLocal],
+              [dx, dy, dz]
+            ],
+            rx: 0,
+            ry: 0,
+            rz: 0,
+            vrx: (Math.random() - 0.5) * 5.2,
+            vry: (Math.random() - 0.5) * 5.2,
+            vrz: (Math.random() - 0.5) * 5.2,
+            age: 0,
+            maxAge: 1.7 + Math.random() * 0.4
+          });
+        }
+      }
+
+      // =========================================================================
+      // 6. TUNNEL CURVATURE & DYNAMIC COLOR HELPERS
+      // =========================================================================
       function lerp(a, b, t) {
         return a + (b - a) * t;
       }
 
-      function getThemeRGBA(mix, alpha) {
-        // Tron Electric Cyan-Blue (0, 215, 255) -> Overdrive Red (255, 32, 56)
-        const r = Math.round(lerp(0, 255, mix));
-        const g = Math.round(lerp(215, 32, mix));
-        const b = Math.round(lerp(255, 56, mix));
-        return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      // 8-second+ hold color cycle palette: Red -> Yellow -> Cyan -> Green -> (loops back to Red)
+      const CYCLE_STOPS = [
+        [255, 34, 58],   // Red
+        [255, 226, 28],  // Yellow
+        [0, 232, 255],   // Cyan
+        [36, 255, 118]   // Green
+      ];
+
+      function updateActiveTunnelColor() {
+        let r = lerp(0, 255, redMix);
+        let g = lerp(224, 34, redMix);
+        let b = lerp(255, 58, redMix);
+
+        if (colorCycleBlend > 0.001) {
+          const wrapped = ((colorCyclePhase % 4) + 4) % 4;
+          const idx0 = Math.floor(wrapped);
+          const idx1 = (idx0 + 1) % 4;
+          const frac = wrapped - idx0;
+          const smoothFrac = frac * frac * (3 - 2 * frac);
+
+          const c0 = CYCLE_STOPS[idx0];
+          const c1 = CYCLE_STOPS[idx1];
+          const cycR = lerp(c0[0], c1[0], smoothFrac);
+          const cycG = lerp(c0[1], c1[1], smoothFrac);
+          const cycB = lerp(c0[2], c1[2], smoothFrac);
+
+          r = lerp(r, cycR, colorCycleBlend);
+          g = lerp(g, cycG, colorCycleBlend);
+          b = lerp(b, cycB, colorCycleBlend);
+        }
+
+        activeR = Math.round(r);
+        activeG = Math.round(g);
+        activeB = Math.round(b);
+
+        activeCoreR = Math.round(lerp(activeR, 255, 0.58));
+        activeCoreG = Math.round(lerp(activeG, 255, 0.58));
+        activeCoreB = Math.round(lerp(activeB, 255, 0.58));
       }
 
-      function getCoreRGBA(mix, alpha) {
-        // Bright hot inner core for neon Tron wireframe lines
-        const r = Math.round(lerp(175, 255, mix));
-        const g = Math.round(lerp(248, 175, mix));
-        const b = Math.round(lerp(255, 185, mix));
-        return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      function getTunnelRGBA(alpha, hotBoost) {
+        if (hotBoost && hotBoost > 0.001) {
+          const r = Math.round(lerp(activeR, 255, hotBoost));
+          const g = Math.round(lerp(activeG, 180, hotBoost * 0.6));
+          const b = Math.round(lerp(activeB, 190, hotBoost * 0.6));
+          return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+        }
+        return `rgba(${activeR}, ${activeG}, ${activeB}, ${alpha.toFixed(3)})`;
+      }
+
+      function getTunnelCoreRGBA(alpha, hotBoost) {
+        if (hotBoost && hotBoost > 0.001) {
+          const r = Math.round(lerp(activeCoreR, 255, hotBoost));
+          const g = Math.round(lerp(activeCoreG, 240, hotBoost));
+          const b = Math.round(lerp(activeCoreB, 240, hotBoost));
+          return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+        }
+        return `rgba(${activeCoreR}, ${activeCoreG}, ${activeCoreB}, ${alpha.toFixed(3)})`;
+      }
+
+      // Compute curved tunnel centerline offset at depth z
+      const curvePoint = { x: 0, y: 0 };
+      const curvePointNear = { x: 0, y: 0 };
+      const curvePointFar = { x: 0, y: 0 };
+
+      function getTunnelOffsetAtZ(z, out) {
+        const zn = z / MAX_Z;
+        const zn2 = zn * zn;
+
+        const ambientX = Math.sin(elapsedTime * 0.42 + zn * 2.2) * 140 * zn2;
+        const ambientY = Math.cos(elapsedTime * 0.34 + zn * 1.9) * 95 * zn2;
+
+        const rippleX = chaosLevel > 0.01
+          ? Math.sin(elapsedTime * 11.5 - zn * 10.0) * 65 * chaosLevel * zn
+          : 0;
+        const rippleY = chaosLevel > 0.01
+          ? Math.cos(elapsedTime * 13.0 - zn * 11.0) * 48 * chaosLevel * zn
+          : 0;
+
+        out.x = steerX * 1950 * zn2 + ambientX + rippleX;
+        out.y = steerY * 1250 * zn2 + ambientY + rippleY;
       }
 
       // =========================================================================
-      // 6. POINTER, MOUSE & TOUCH INPUT HANDLERS
+      // 7. INPUT HANDLING (MOUSE, TOUCH, DOUBLE-TAP, AUDIO UNLOCK & STEERING)
       // =========================================================================
       function updateSteeringFromClient(clientX, clientY) {
         if (width <= 0 || height <= 0) return;
-        targetSteerX = Math.max(-1, Math.min(1, (clientX / width) * 2 - 1));
-        targetSteerY = Math.max(-1, Math.min(1, (clientY / height) * 2 - 1));
+        const nx = (clientX / width) * 2 - 1;
+        const ny = (clientY / height) * 2 - 1;
+        targetSteerX = Math.max(-1, Math.min(1, nx));
+        targetSteerY = Math.max(-1, Math.min(1, ny));
       }
 
       function onPointerStart(clientX, clientY) {
+        const now = performance.now();
+        SynthwaveAudio.init();
         markActivity();
         hideHint();
         updateSteeringFromClient(clientX, clientY);
@@ -290,6 +1401,16 @@
         clickBoost = Math.min(clickBoost + CLICK_IMPULSE, 1200);
         fovKick = 1.0;
         clickRedPulse = 1.0;
+
+        const dist = Math.hypot(clientX - lastTapX, clientY - lastTapY);
+        if (now - lastTapTime <= DOUBLE_TAP_MS && dist < 90) {
+          triggerShockwave();
+          lastTapTime = 0;
+        } else {
+          lastTapTime = now;
+          lastTapX = clientX;
+          lastTapY = clientY;
+        }
       }
 
       function onPointerEnd() {
@@ -299,10 +1420,12 @@
 
       window.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
+        if (performance.now() - lastTouchTime < 500) return;
         onPointerStart(e.clientX, e.clientY);
       });
 
       window.addEventListener('mousemove', (e) => {
+        SynthwaveAudio.resumeIfSuspended();
         markActivity();
         updateSteeringFromClient(e.clientX, e.clientY);
       });
@@ -316,6 +1439,7 @@
       });
 
       window.addEventListener('touchstart', (e) => {
+        lastTouchTime = performance.now();
         if (e.touches.length > 0) {
           const t = e.touches[0];
           onPointerStart(t.clientX, t.clientY);
@@ -323,6 +1447,7 @@
       }, { passive: true });
 
       window.addEventListener('touchmove', (e) => {
+        SynthwaveAudio.resumeIfSuspended();
         markActivity();
         if (e.touches.length > 0) {
           const t = e.touches[0];
@@ -330,131 +1455,203 @@
         }
       }, { passive: true });
 
-      window.addEventListener('touchend', onPointerEnd, { passive: true });
-      window.addEventListener('touchcancel', onPointerEnd, { passive: true });
+      window.addEventListener('touchend', () => {
+        onPointerEnd();
+      }, { passive: true });
+
+      window.addEventListener('touchcancel', () => {
+        isPointerDown = false;
+      }, { passive: true });
 
       // =========================================================================
-      // 7. MAIN ANIMATION LOOP
+      // 8. MAIN ANIMATION LOOP
       // =========================================================================
       let lastTime = performance.now();
 
       function animate(now) {
-        requestAnimationFrame(animate);
-
         const dt = Math.min((now - lastTime) / 1000, 0.05);
         lastTime = now;
         elapsedTime += dt;
 
         // Reappear prompt box after 10 seconds of inactivity
-        if (hintHidden && !isPointerDown && (now - lastActivityTime) >= IDLE_REAPPEAR_MS) {
+        if (!isPointerDown && !hintVisible && (now - lastActivityTime >= IDLE_REAPPEAR_MS)) {
           showHint();
         }
 
-        // --- Update Hold Ramp & Speed ---
+        // --- Update Hold Ramps (2s Speed, 5s Walls & Blue Stars, 8s Rumble & Color Cycle) ---
         if (isPointerDown) {
           holdTime = Math.min(RAMP_DURATION, holdTime + dt);
           rumbleHoldTime = Math.min(RUMBLE_RAMP_DURATION, rumbleHoldTime + dt);
+          totalHoldTime += dt;
         } else {
-          holdTime = Math.max(0, holdTime - dt * 2.2);
-          rumbleHoldTime = Math.max(0, rumbleHoldTime - dt * 4.5);
+          holdTime = Math.max(0, holdTime - dt * 1.65);
+          rumbleHoldTime = Math.max(0, rumbleHoldTime - dt * 2.4);
+          totalHoldTime = 0;
         }
 
-        // Punchy ease-out ramp curve so acceleration feels immediate
+        // Smoothly loosen wall polygons & fade in blue polygon stars after 5 seconds held
+        const past5s = isPointerDown && totalHoldTime > LOOSE_HOLD_THRESHOLD;
+        const targetLoose = past5s
+          ? Math.min(1, (totalHoldTime - LOOSE_HOLD_THRESHOLD) / LOOSE_RAMP_DURATION)
+          : 0;
+        looseAmount += (targetLoose - looseAmount) * (1 - Math.exp(-(isPointerDown ? 2.4 : 4.2) * dt));
+
+        const targetStarVis = past5s ? 1 : 0;
+        starVisibility += (targetStarVis - starVisibility) * (1 - Math.exp(-(past5s ? 2.2 : 4.0) * dt));
+
+        // After 8 seconds held, alternate tunnel color: Red -> Yellow -> Cyan -> Green -> Red
+        const past8sColor = isPointerDown && totalHoldTime > COLOR_CYCLE_THRESHOLD;
+        if (past8sColor) {
+          colorCyclePhase = (colorCyclePhase + dt * COLOR_CYCLE_SPEED) % 4;
+          colorCycleBlend += (1 - colorCycleBlend) * (1 - Math.exp(-3.0 * dt));
+        } else {
+          colorCycleBlend += (0 - colorCycleBlend) * (1 - Math.exp(-3.5 * dt));
+          if (colorCycleBlend < 0.01) {
+            colorCyclePhase = 0;
+          }
+        }
+
+        // Punchy ease-out speed curve so acceleration feels immediate
         const rampProgress = holdTime / RAMP_DURATION;
         const easedRamp = 1 - Math.pow(1 - rampProgress, 2.2);
-        const holdTargetSpeed = BASE_SPEED + (MAX_SPEED - BASE_SPEED) * easedRamp;
+        const holdTargetSpeed = lerp(BASE_SPEED, MAX_SPEED, easedRamp);
 
-        // Decay click boost impulse and FOV kick
-        clickBoost *= Math.exp(-3.6 * dt);
-        fovKick *= Math.exp(-4.5 * dt);
+        clickBoost *= Math.exp(-3.4 * dt);
+        fovKick *= Math.exp(-4.0 * dt);
 
         const targetSpeed = Math.min(MAX_SPEED + 450, holdTargetSpeed + clickBoost);
-        const speedResponse = isPointerDown ? 7.5 : 4.2;
-        currentSpeed += (targetSpeed - currentSpeed) * (1 - Math.exp(-speedResponse * dt));
+        currentSpeed += (targetSpeed - currentSpeed) * (1 - Math.exp(-10 * dt));
 
-        // Normalized speed factor [0..1] for speed blur, FOV warp, and trails
         const speedNorm = Math.max(0, Math.min(1, (currentSpeed - BASE_SPEED) / (MAX_SPEED - BASE_SPEED)));
 
-        // Gradual 8-second rumble/turbulence build-up while holding at high speed
-        const rumbleProgress = rumbleHoldTime / RUMBLE_RAMP_DURATION;
-        chaosLevel = Math.pow(rumbleProgress, 1.45) * speedNorm;
+        // Update synthwave audio mix (~1.2s fade in on hold, ~1.25s fade out on release)
+        SynthwaveAudio.update(isPointerDown, speedNorm, dt);
 
-        // Subtle micro-surges in forward velocity at peak rumble
+        // Gradual 8-second build-up for rumbling movement & controlled peak turbulence
+        const rumbleProgress = rumbleHoldTime / RUMBLE_RAMP_DURATION;
+        const targetChaos = Math.pow(rumbleProgress, 1.45) * Math.min(1, speedNorm * 1.1);
+        chaosLevel += (targetChaos - chaosLevel) * (1 - Math.exp(-4.5 * dt));
+
         const speedSurge = chaosLevel > 0.01
           ? 1 + (Math.sin(elapsedTime * 24) * 0.05 + (Math.random() - 0.5) * 0.06) * chaosLevel
           : 1;
 
-        // Advance forward along tunnel
-        tunnelOffset = (tunnelOffset + currentSpeed * speedSurge * dt) % RING_SPACING;
+        worldDistance += currentSpeed * speedSurge * dt;
+        const baseRingIndex = Math.floor(worldDistance / RING_SPACING);
+        tunnelOffset = worldDistance - baseRingIndex * RING_SPACING;
 
-        // --- Update Gradual Red Color Shift ---
-        // Stay red while held down; quick clicks still produce a smooth momentary red pulse
-        clickRedPulse = Math.max(0, clickRedPulse - dt * 2.4);
-        const targetRed = isPointerDown ? 1.0 : clickRedPulse;
-        const redRate = targetRed > redMix ? 4.2 : 3.0;
+        // --- Update Active Shockwaves & Trigger Wall Shattering ---
+        shockwaveFlash *= Math.exp(-5.5 * dt);
+        shockwaveShake *= Math.exp(-6.0 * dt);
+
+        for (let i = shockwaves.length - 1; i >= 0; i--) {
+          const wave = shockwaves[i];
+          const effectiveSpeed = Math.max(wave.speed, currentSpeed + SHOCKWAVE_LEAD_SPEED);
+          wave.worldZ += effectiveSpeed * dt;
+
+          const frontRing = Math.floor(wave.worldZ / RING_SPACING);
+          const startRing = Math.max(wave.lastHitRing + 1, baseRingIndex);
+          for (let ri = startRing; ri <= frontRing; ri++) {
+            shatterRing(ri);
+          }
+          wave.lastHitRing = Math.max(wave.lastHitRing, frontRing);
+
+          if (wave.worldZ - worldDistance > SHOCKWAVE_MAX_LEAD) {
+            shockwaves.splice(i, 1);
+          }
+        }
+
+        for (const [ri, state] of ringStates) {
+          if (ri < baseRingIndex - 2 || elapsedTime >= state.repairStart + REPAIR_DURATION) {
+            ringStates.delete(ri);
+          }
+        }
+
+        // --- Update Gradual Red Color Shift & Active Tunnel Palette ---
+        clickRedPulse *= Math.exp(-2.8 * dt);
+        const targetRed = isPointerDown ? 1.0 : Math.min(1.0, clickRedPulse);
+        const redRate = isPointerDown ? 3.2 : 2.6;
         redMix += (targetRed - redMix) * (1 - Math.exp(-redRate * dt));
+        updateActiveTunnelColor();
 
-        // --- Update Smooth Mouse Steering ---
-        const steerSmooth = 1 - Math.exp(-4.8 * dt);
-        currentSteerX += (targetSteerX - currentSteerX) * steerSmooth;
-        currentSteerY += (targetSteerY - currentSteerY) * steerSmooth;
+        // --- Smooth Mouse Steering & Camera Banking ---
+        const steerSmooth = 1 - Math.exp(-6.5 * dt);
+        steerX += (targetSteerX - steerX) * steerSmooth;
+        steerY += (targetSteerY - steerY) * steerSmooth;
 
-        // Camera banking roll proportional to horizontal steering + controlled roll rumble
-        const rollJitter = chaosLevel > 0.01
-          ? (Math.sin(elapsedTime * 22) * 0.02 + Math.cos(elapsedTime * 35) * 0.012 + (Math.random() - 0.5) * 0.02) * chaosLevel
-          : 0;
-        const rollAngle = -currentSteerX * 0.14 + rollJitter;
-        const cosRoll = Math.cos(rollAngle);
-        const sinRoll = Math.sin(rollAngle);
+        const targetRoll = -steerX * 0.17 + Math.sin(elapsedTime * 19) * chaosLevel * 0.032;
+        cameraRoll += (targetRoll - cameraRoll) * (1 - Math.exp(-7 * dt));
+        const cosRoll = Math.cos(cameraRoll);
+        const sinRoll = Math.sin(cameraRoll);
 
-        // Dynamic FOV stretches perspective as speed increases, with gentle rumble pulsing
-        const minDim = Math.min(width, height);
-        const baseFov = minDim * 0.85;
-        const fovTurbulence = chaosLevel > 0.01
-          ? (Math.sin(elapsedTime * 28) * 0.02 + (Math.random() - 0.5) * 0.02) * chaosLevel
-          : 0;
-        const fov = baseFov * (1 - speedNorm * 0.28 - fovKick * 0.08 + fovTurbulence);
+        const baseFov = Math.min(width, height) * 0.88;
+        const fovWarp = 1 - speedNorm * 0.24 - fovKick * 0.08 + Math.sin(elapsedTime * 26) * chaosLevel * 0.025;
+        const fov = baseFov * fovWarp;
 
-        // Gradual rumbling camera shake & buffeting (builds smoothly over 8 seconds)
-        const shakeMag = chaosLevel * 9.5;
+        const shakeMag = chaosLevel * 9.5 + shockwaveShake * 18;
         const buffetX = Math.sin(elapsedTime * 34) * chaosLevel * 4.5;
         const buffetY = Math.cos(elapsedTime * 41) * chaosLevel * 4.5;
         const cx = width * 0.5 + buffetX + (Math.random() - 0.5) * shakeMag;
         const cy = height * 0.5 + buffetY + (Math.random() - 0.5) * shakeMag;
 
         // --- Background Clear with Progressive Speed Motion Blur ---
-        // Higher speed = lower clear alpha = stronger wireframe motion-blur trails
         const clearAlpha = lerp(0.46, 0.14, Math.pow(speedNorm, 0.85));
         ctx.globalCompositeOperation = 'source-over';
         ctx.fillStyle = `rgba(2, 4, 10, ${clearAlpha.toFixed(3)})`;
         ctx.fillRect(0, 0, width, height);
 
-        // Subtle vanishing-point glow in the distance
-        getTunnelOffsetAtZ(MAX_Z, curvePoint);
-        const vpScale = fov / MAX_Z;
-        const vpRotX = curvePoint.x * cosRoll - curvePoint.y * sinRoll;
-        const vpRotY = curvePoint.x * sinRoll + curvePoint.y * cosRoll;
-        const vpX = cx + vpRotX * vpScale;
-        const vpY = cy + vpRotY * vpScale;
+        // Brief radial impact flash when launching a shockwave
+        if (shockwaveFlash > 0.02) {
+          const flashGrad = ctx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(width, height) * 0.65);
+          flashGrad.addColorStop(0, `rgba(255, 255, 255, ${(shockwaveFlash * 0.22).toFixed(3)})`);
+          flashGrad.addColorStop(0.4, getTunnelRGBA(shockwaveFlash * 0.18, 0.35));
+          flashGrad.addColorStop(1, 'rgba(2, 4, 10, 0)');
+          ctx.fillStyle = flashGrad;
+          ctx.fillRect(0, 0, width, height);
+        }
 
-        const glowRadius = minDim * (0.24 + speedNorm * 0.12);
+        // Subtle vanishing-point glow in the distance
+        getTunnelOffsetAtZ(MAX_Z * 0.96, curvePoint);
+        const vpScale = fov / (MAX_Z * 0.96);
+        const vpX = cx + (curvePoint.x * cosRoll - curvePoint.y * sinRoll) * vpScale;
+        const vpY = cy + (curvePoint.x * sinRoll + curvePoint.y * cosRoll) * vpScale;
+        const glowRadius = Math.max(width, height) * (0.22 + speedNorm * 0.14);
         const vpGrad = ctx.createRadialGradient(vpX, vpY, 0, vpX, vpY, glowRadius);
-        vpGrad.addColorStop(0, getThemeRGBA(redMix, 0.16 + speedNorm * 0.14));
-        vpGrad.addColorStop(0.5, getThemeRGBA(redMix, 0.05 + speedNorm * 0.04));
+        vpGrad.addColorStop(0, getTunnelRGBA(0.16 + speedNorm * 0.14));
+        vpGrad.addColorStop(0.55, getTunnelRGBA(0.04));
         vpGrad.addColorStop(1, 'rgba(2, 4, 10, 0)');
         ctx.fillStyle = vpGrad;
         ctx.fillRect(0, 0, width, height);
 
-        // Switch to additive blending for authentic glowing Tron neon lines
         ctx.globalCompositeOperation = 'lighter';
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
 
         // --- Project All Tunnel Rings ---
         for (let r = 0; r < NUM_RINGS; r++) {
+          const ringIdx = baseRingIndex + r + 1;
+          ringWorldIndices[r] = ringIdx;
+
           let z = (r + 1) * RING_SPACING - tunnelOffset;
           if (z < NEAR_Z) z = NEAR_Z;
           ringZValues[r] = z;
+
+          const state = ringStates.get(ringIdx);
+          let integrity = 1;
+          let repairFlash = 0;
+          let repairExpand = 1;
+
+          if (state) {
+            if (elapsedTime < state.repairStart) {
+              integrity = 0;
+            } else {
+              const t = Math.min(1, (elapsedTime - state.repairStart) / REPAIR_DURATION);
+              integrity = t;
+              repairFlash = Math.sin(t * Math.PI);
+              repairExpand = 1 + Math.pow(1 - t, 2.2) * 0.26;
+            }
+          }
+
+          ringIntegrity[r] = integrity;
+          ringRepairFlash[r] = repairFlash;
 
           getTunnelOffsetAtZ(z, curvePoint);
           const scale = fov / z;
@@ -462,12 +1659,11 @@
           const outY = projRingsY[r];
           const depthRatio = 1 - Math.min(1, z / MAX_Z);
 
-          // Subtle erratic energy jitter on vertices at peak rumble
           const ringJitter = chaosLevel > 0.1 ? chaosLevel * depthRatio * 1.5 : 0;
 
           for (let s = 0; s < RING_SEGMENTS; s++) {
-            const wx = ringVertX[s] + curvePoint.x;
-            const wy = ringVertY[s] + curvePoint.y;
+            const wx = ringVertX[s] * repairExpand + curvePoint.x;
+            const wy = ringVertY[s] * repairExpand + curvePoint.y;
             const rx = wx * cosRoll - wy * sinRoll;
             const ry = wx * sinRoll + wy * cosRoll;
             outX[s] = cx + rx * scale + (ringJitter ? (Math.random() - 0.5) * ringJitter : 0);
@@ -475,11 +1671,17 @@
           }
         }
 
+        const baseGridFade = 1 - looseAmount * 0.42;
+
         // --- Draw Longitudinal Grid Rails (Far to Near) ---
         for (let r = NUM_RINGS - 1; r >= 1; r--) {
+          const railIntegrity = Math.min(ringIntegrity[r], ringIntegrity[r - 1]);
+          if (railIntegrity <= 0.01) continue;
+
           const zNear = ringZValues[r - 1];
           const depthRatio = 1 - Math.min(1, zNear / MAX_Z);
-          const alpha = Math.pow(depthRatio, 1.6) * 0.72;
+          const repairGlow = Math.max(ringRepairFlash[r], ringRepairFlash[r - 1]);
+          const alpha = Math.pow(depthRatio, 1.6) * 0.72 * railIntegrity * baseGridFade;
           if (alpha < 0.015) continue;
 
           const xA = projRingsX[r];
@@ -493,24 +1695,29 @@
             ctx.lineTo(xB[s], yB[s]);
           }
 
-          // Outer neon bloom pass
-          ctx.lineWidth = 1.6 + depthRatio * 2.4;
-          ctx.strokeStyle = getThemeRGBA(redMix, alpha * 0.42);
+          ctx.lineWidth = 1.6 + depthRatio * 2.4 + repairGlow * 2.0;
+          ctx.strokeStyle = repairGlow > 0.05
+            ? `rgba(120, 245, 255, ${(alpha * (0.42 + repairGlow * 0.45)).toFixed(3)})`
+            : getTunnelRGBA(alpha * 0.42);
           ctx.stroke();
 
-          // Crisp hot inner core pass
-          ctx.lineWidth = 0.75 + depthRatio * 0.9;
-          ctx.strokeStyle = getCoreRGBA(redMix, alpha * 0.78);
+          ctx.lineWidth = 0.75 + depthRatio * 0.9 + repairGlow * 0.8;
+          ctx.strokeStyle = repairGlow > 0.05
+            ? `rgba(235, 255, 255, ${(Math.min(1, alpha * 0.9 + repairGlow * 0.45)).toFixed(3)})`
+            : getTunnelCoreRGBA(alpha * 0.78);
           ctx.stroke();
         }
 
         // --- Draw Beveled Rectangular Tunnel Rings (Far to Near) ---
         for (let r = NUM_RINGS - 1; r >= 0; r--) {
+          const integrity = ringIntegrity[r];
+          if (integrity <= 0.01) continue;
+
           const z = ringZValues[r];
-          const depthRatio = 1 - Math.min(1, z / MAX_Z); // 0 = far, 1 = near
-          // Subtle electrical flicker on rings during peak overdrive rumble
+          const depthRatio = 1 - Math.min(1, z / MAX_Z);
+          const repairGlow = ringRepairFlash[r];
           const flicker = chaosLevel > 0.15 ? (1 - (Math.random() * 0.12 * chaosLevel)) : 1;
-          const alpha = Math.pow(depthRatio, 1.55) * 0.95 * flicker;
+          const alpha = Math.pow(depthRatio, 1.55) * 0.95 * flicker * integrity * baseGridFade;
           if (alpha < 0.015) continue;
 
           const rx = projRingsX[r];
@@ -523,52 +1730,337 @@
           }
           ctx.closePath();
 
-          // Outer Tron glow pass
-          ctx.lineWidth = 2.0 + depthRatio * 3.6;
-          ctx.strokeStyle = getThemeRGBA(redMix, alpha * 0.42);
+          ctx.lineWidth = 2.0 + depthRatio * 3.6 + repairGlow * 3.5;
+          ctx.strokeStyle = repairGlow > 0.05
+            ? `rgba(90, 240, 255, ${(Math.min(1, alpha * 0.55 + repairGlow * 0.45)).toFixed(3)})`
+            : getTunnelRGBA(alpha * 0.42);
           ctx.stroke();
 
-          // Crisp inner wireframe pass
-          ctx.lineWidth = 0.85 + depthRatio * 1.15;
-          ctx.strokeStyle = getCoreRGBA(redMix, alpha * 0.92);
+          ctx.lineWidth = 0.85 + depthRatio * 1.15 + repairGlow * 1.1;
+          ctx.strokeStyle = repairGlow > 0.05
+            ? `rgba(255, 255, 255, ${(Math.min(1, alpha * 0.95 + repairGlow * 0.5)).toFixed(3)})`
+            : getTunnelCoreRGBA(alpha * 0.92);
+          ctx.stroke();
+        }
+
+        // --- Loosening Wall Polygons (Active When Held Longer Than 5 Seconds) ---
+        if (looseAmount > 0.01) {
+          for (let r = NUM_RINGS - 2; r >= 1; r--) {
+            const panelIntegrity = Math.min(ringIntegrity[r], ringIntegrity[r - 1]);
+            if (panelIntegrity < 0.5) continue;
+
+            const zNear = ringZValues[r - 1];
+            const zFar = ringZValues[r];
+            if (zNear <= NEAR_Z + 8) continue;
+
+            const depthRatio = 1 - Math.min(1, zNear / MAX_Z);
+            if (depthRatio < 0.14) continue;
+
+            const ringIdx = ringWorldIndices[r - 1];
+            getTunnelOffsetAtZ(zNear, curvePointNear);
+            getTunnelOffsetAtZ(zFar, curvePointFar);
+
+            const scaleNear = fov / zNear;
+            const scaleFar = fov / zFar;
+
+            for (let s = 0; s < RING_SEGMENTS; s++) {
+              const h1 = panelHash(ringIdx, s, 1);
+              const threshold = h1 * 0.68;
+              if (looseAmount <= threshold) continue;
+
+              const pLoose = Math.min(1, (looseAmount - threshold) / (1 - threshold));
+              const h2 = panelHash(ringIdx, s, 2);
+              const h3 = panelHash(ringIdx, s, 3);
+
+              const nextS = (s + 1) % RING_SEGMENTS;
+              const x0 = ringVertX[s];
+              const y0 = ringVertY[s];
+              const x1 = ringVertX[nextS];
+              const y1 = ringVertY[nextS];
+
+              const mx = (x0 + x1) * 0.5;
+              const my = (y0 + y1) * 0.5;
+              const len = Math.hypot(mx, my) || 1;
+              const nx = mx / len;
+              const ny = my / len;
+
+              const freq = 6.5 + h2 * 9.0;
+              const phase = h3 * Math.PI * 2;
+              const dir = h2 < 0.65 ? -1 : 1;
+              const rattle = 0.55 + 0.45 * Math.sin(elapsedTime * freq + phase);
+              const lift = dir * pLoose * (14 + h3 * 24) * rattle;
+              const tiltX = Math.sin(elapsedTime * (freq * 0.7) + phase) * pLoose * 10;
+              const tiltY = Math.cos(elapsedTime * (freq * 0.85) + phase) * pLoose * 10;
+
+              const inset = 1 - pLoose * 0.09;
+              const ax = mx + (x0 - mx) * inset + nx * lift + tiltX;
+              const ay = my + (y0 - my) * inset + ny * lift + tiltY;
+              const bx = mx + (x1 - mx) * inset + nx * lift - tiltX;
+              const by = my + (y1 - my) * inset + ny * lift - tiltY;
+
+              const cxF = mx + (x1 - mx) * inset + nx * (lift * 0.85) + tiltX * 0.6;
+              const cyF = my + (y1 - my) * inset + ny * (lift * 0.85) - tiltY * 0.6;
+              const dxF = mx + (x0 - mx) * inset + nx * (lift * 0.85) - tiltX * 0.6;
+              const dyF = my + (y0 - my) * inset + ny * (lift * 0.85) + tiltY * 0.6;
+
+              const w0x = ax + curvePointNear.x, w0y = ay + curvePointNear.y;
+              const w1x = bx + curvePointNear.x, w1y = by + curvePointNear.y;
+              const w2x = cxF + curvePointFar.x, w2y = cyF + curvePointFar.y;
+              const w3x = dxF + curvePointFar.x, w3y = dyF + curvePointFar.y;
+
+              shardProjX[0] = cx + (w0x * cosRoll - w0y * sinRoll) * scaleNear;
+              shardProjY[0] = cy + (w0x * sinRoll + w0y * cosRoll) * scaleNear;
+              shardProjX[1] = cx + (w1x * cosRoll - w1y * sinRoll) * scaleNear;
+              shardProjY[1] = cy + (w1x * sinRoll + w1y * cosRoll) * scaleNear;
+              shardProjX[2] = cx + (w2x * cosRoll - w2y * sinRoll) * scaleFar;
+              shardProjY[2] = cy + (w2x * sinRoll + w2y * cosRoll) * scaleFar;
+              shardProjX[3] = cx + (w3x * cosRoll - w3y * sinRoll) * scaleFar;
+              shardProjY[3] = cy + (w3x * sinRoll + w3y * cosRoll) * scaleFar;
+
+              const panelAlpha = Math.pow(depthRatio, 1.35) * pLoose * panelIntegrity * 0.9;
+              if (panelAlpha < 0.03) continue;
+
+              ctx.beginPath();
+              ctx.moveTo(shardProjX[0], shardProjY[0]);
+              ctx.lineTo(shardProjX[1], shardProjY[1]);
+              ctx.lineTo(shardProjX[2], shardProjY[2]);
+              ctx.lineTo(shardProjX[3], shardProjY[3]);
+              ctx.closePath();
+
+              ctx.fillStyle = getTunnelRGBA(panelAlpha * 0.12);
+              ctx.fill();
+
+              ctx.lineWidth = 0.85 + depthRatio * 1.15;
+              ctx.strokeStyle = getTunnelCoreRGBA(panelAlpha * 0.88);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // --- Draw Active Shattering Shockwave Fronts ---
+        for (let i = 0; i < shockwaves.length; i++) {
+          const wave = shockwaves[i];
+          const wz = wave.worldZ - worldDistance;
+          if (wz < NEAR_Z || wz > MAX_Z) continue;
+
+          const depthRatio = 1 - Math.min(1, wz / MAX_Z);
+          const waveAlpha = Math.pow(depthRatio, 0.85);
+          getTunnelOffsetAtZ(wz, curvePoint);
+          const scale = fov / wz;
+
+          for (let layer = 0; layer < 2; layer++) {
+            const expand = layer === 0 ? 1.06 : 1.16;
+            const jitterAmt = layer === 0 ? 14 : 6;
+            ctx.beginPath();
+            for (let s = 0; s < RING_SEGMENTS; s++) {
+              const vx = ringVertX[s] * expand + (Math.random() - 0.5) * jitterAmt + curvePoint.x;
+              const vy = ringVertY[s] * expand + (Math.random() - 0.5) * jitterAmt + curvePoint.y;
+              const sx = cx + (vx * cosRoll - vy * sinRoll) * scale;
+              const sy = cy + (vx * sinRoll + vy * cosRoll) * scale;
+              if (s === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            }
+            ctx.closePath();
+
+            if (layer === 0) {
+              ctx.lineWidth = 4.5 + depthRatio * 9;
+              ctx.strokeStyle = getTunnelRGBA(waveAlpha * 0.65, 0.45);
+              ctx.stroke();
+
+              ctx.lineWidth = 1.8 + depthRatio * 3.0;
+              ctx.strokeStyle = `rgba(255, 255, 255, ${(waveAlpha * 0.95).toFixed(3)})`;
+              ctx.stroke();
+            } else {
+              ctx.lineWidth = 1.4 + depthRatio * 2.5;
+              ctx.strokeStyle = getTunnelCoreRGBA(waveAlpha * 0.4, 0.3);
+              ctx.stroke();
+            }
+          }
+        }
+
+        // --- Update & Render Shattered 3D Wireframe Quad Shards ---
+        for (let i = shards.length - 1; i >= 0; i--) {
+          const sh = shards[i];
+          sh.age += dt;
+          const relZ = sh.worldZ - worldDistance;
+
+          if (sh.age >= sh.maxAge || relZ <= NEAR_Z || relZ > MAX_Z * 1.45) {
+            shards.splice(i, 1);
+            continue;
+          }
+
+          const outwardAccel = 340 * dt;
+          sh.vx += sh.nx * outwardAccel;
+          sh.vy += sh.ny * outwardAccel;
+          sh.vz += 180 * dt;
+
+          sh.x += sh.vx * dt;
+          sh.y += sh.vy * dt;
+          sh.worldZ += sh.vz * dt;
+          sh.rx += sh.vrx * dt;
+          sh.ry += sh.vry * dt;
+          sh.rz += sh.vrz * dt;
+
+          const zCenter = sh.worldZ - worldDistance;
+          if (zCenter <= NEAR_Z) continue;
+
+          getTunnelOffsetAtZ(zCenter, curvePoint);
+
+          const lifeRatio = 1 - sh.age / sh.maxAge;
+          const shardScale = Math.max(0.04, Math.pow(lifeRatio, 0.9));
+
+          const cxR = Math.cos(sh.rx), sxR = Math.sin(sh.rx);
+          const cyR = Math.cos(sh.ry), syR = Math.sin(sh.ry);
+          const czR = Math.cos(sh.rz), szR = Math.sin(sh.rz);
+
+          let valid = true;
+
+          for (let v = 0; v < 4; v++) {
+            const pt = sh.verts[v];
+            const lx = pt[0] * shardScale;
+            const ly = pt[1] * shardScale;
+            const lz = pt[2] * shardScale;
+
+            const y1 = ly * cxR - lz * sxR;
+            const z1 = ly * sxR + lz * cxR;
+            const x2 = lx * cyR + z1 * syR;
+            const z2 = -lx * syR + z1 * cyR;
+            const x3 = x2 * czR - y1 * szR;
+            const y3 = x2 * szR + y1 * czR;
+
+            const vz = zCenter + z2;
+            if (vz < NEAR_Z) {
+              valid = false;
+              break;
+            }
+            const vScale = fov / vz;
+            const wx = sh.x + x3 + curvePoint.x;
+            const wy = sh.y + y3 + curvePoint.y;
+            shardProjX[v] = cx + (wx * cosRoll - wy * sinRoll) * vScale;
+            shardProjY[v] = cy + (wx * sinRoll + wy * cosRoll) * vScale;
+          }
+
+          if (!valid) continue;
+
+          const depthRatio = 1 - Math.min(1, zCenter / MAX_Z);
+          const shardAlpha = Math.pow(lifeRatio, 1.05) * Math.pow(depthRatio, 0.9);
+          if (shardAlpha < 0.02) continue;
+
+          const impactHot = Math.max(0, 1 - sh.age * 3.8);
+
+          ctx.beginPath();
+          ctx.moveTo(shardProjX[0], shardProjY[0]);
+          ctx.lineTo(shardProjX[1], shardProjY[1]);
+          ctx.lineTo(shardProjX[2], shardProjY[2]);
+          ctx.lineTo(shardProjX[3], shardProjY[3]);
+          ctx.closePath();
+
+          ctx.fillStyle = getTunnelRGBA(shardAlpha * (0.14 + impactHot * 0.16), impactHot * 0.5);
+          ctx.fill();
+
+          ctx.lineWidth = Math.max(0.6, (0.9 + depthRatio * 1.4) * (0.4 + 0.6 * shardScale));
+          ctx.strokeStyle = impactHot > 0.2
+            ? `rgba(255, 240, 230, ${(shardAlpha * 0.95).toFixed(3)})`
+            : getTunnelCoreRGBA(shardAlpha * 0.88);
           ctx.stroke();
         }
 
         // --- Peripheral Radial Speed Streaks at High Speed ---
-        if (speedNorm > 0.18) {
-          const streakIntensity = (speedNorm - 0.18) / 0.82;
-          const numStreaks = Math.floor(12 + streakIntensity * 28 + chaosLevel * 8);
-          const maxR = Math.hypot(width, height) * 0.65;
+        if (speedNorm > 0.25) {
+          const streakIntensity = (speedNorm - 0.25) / 0.75;
+          const streakCount = Math.floor(8 + streakIntensity * 16 + chaosLevel * 10);
+          const maxDim = Math.max(width, height);
+          ctx.lineCap = 'round';
 
-          ctx.lineWidth = 1.2 + streakIntensity * 1.6 + chaosLevel * 0.5;
-          for (let i = 0; i < numStreaks; i++) {
-            const angle = (i / numStreaks) * Math.PI * 2 + Math.sin(elapsedTime * 11 + i * 3.1) * (0.06 + chaosLevel * 0.08);
-            const innerR = maxR * (0.46 + ((i * 37 + Math.floor(elapsedTime * (28 + chaosLevel * 18))) % 17) / 44);
-            const outerR = innerR + maxR * (0.14 + streakIntensity * 0.24 + chaosLevel * 0.08);
-
-            const sx0 = cx + Math.cos(angle) * innerR;
-            const sy0 = cy + Math.sin(angle) * innerR;
-            const sx1 = cx + Math.cos(angle) * outerR;
-            const sy1 = cy + Math.sin(angle) * outerR;
+          for (let i = 0; i < streakCount; i++) {
+            const angle = Math.random() * Math.PI * 2;
+            const innerR = maxDim * (0.28 + Math.random() * 0.22);
+            const len = maxDim * (0.1 + streakIntensity * 0.24) * (0.6 + Math.random() * 0.7);
+            const x0 = cx + Math.cos(angle) * innerR;
+            const y0 = cy + Math.sin(angle) * innerR;
+            const x1 = cx + Math.cos(angle) * (innerR + len);
+            const y1 = cy + Math.sin(angle) * (innerR + len);
 
             ctx.beginPath();
-            ctx.moveTo(sx0, sy0);
-            ctx.lineTo(sx1, sy1);
-            ctx.strokeStyle = getThemeRGBA(redMix, streakIntensity * 0.26);
+            ctx.moveTo(x0, y0);
+            ctx.lineTo(x1, y1);
+            ctx.lineWidth = 0.8 + streakIntensity * 1.2;
+            ctx.strokeStyle = getTunnelRGBA((0.06 + streakIntensity * 0.18) * Math.random());
             ctx.stroke();
           }
         }
 
-        // --- Update & Render Small Crisp Dot Particles with Speed Trails ---
+        // --- Update & Render Little BLUE Wireframe Polygon Stars (ONLY After 5s Held) ---
+        if (starVisibility > 0.01) {
+          for (let i = 0; i < STAR_COUNT; i++) {
+            const st = polyStars[i];
+            st.z -= currentSpeed * st.speedFactor * dt;
+            st.rot += st.vRot * dt;
+
+            if (st.z <= NEAR_Z) {
+              resetPolyStar(st, false);
+              continue;
+            }
+
+            const depthRatio = 1 - Math.min(1, st.z / MAX_Z);
+            const starAlpha = Math.pow(depthRatio, 1.15) * 0.94 * starVisibility;
+            if (starAlpha < 0.03) continue;
+
+            getTunnelOffsetAtZ(st.z, curvePoint);
+            const scale = fov / st.z;
+            const outerScreen = st.outerR * scale;
+            if (outerScreen < 0.8) continue;
+
+            const innerScreen = st.innerR * scale;
+            const wx = st.x + curvePoint.x;
+            const wy = st.y + curvePoint.y;
+            const sx = cx + (wx * cosRoll - wy * sinRoll) * scale;
+            const sy = cy + (wx * sinRoll + wy * cosRoll) * scale;
+
+            if (sx < -outerScreen || sx > width + outerScreen || sy < -outerScreen || sy > height + outerScreen) {
+              continue;
+            }
+
+            const totalVerts = st.points * 2;
+            const stepAngle = Math.PI / st.points;
+            const baseAngle = st.rot + cameraRoll;
+
+            ctx.beginPath();
+            for (let k = 0; k < totalVerts; k++) {
+              const rLen = (k % 2 === 0) ? outerScreen : innerScreen;
+              const ang = baseAngle + k * stepAngle;
+              const px = sx + Math.cos(ang) * rLen;
+              const py = sy + Math.sin(ang) * rLen;
+              if (k === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.closePath();
+
+            ctx.fillStyle = `rgba(0, 175, 255, ${(starAlpha * 0.22).toFixed(3)})`;
+            ctx.fill();
+
+            ctx.lineWidth = Math.max(0.75, 0.85 + depthRatio * 1.0);
+            ctx.strokeStyle = `rgba(115, 225, 255, ${(starAlpha * 0.95).toFixed(3)})`;
+            ctx.stroke();
+          }
+        }
+
+        // --- Update & Render Small Crisp Dot Particles (with Speed Trails) ---
+        const trailFactor = Math.max(0, (currentSpeed - BASE_SPEED * 1.15) / (MAX_SPEED - BASE_SPEED));
+
         for (let i = 0; i < PARTICLE_COUNT; i++) {
           const p = particles[i];
-          const prevZ = p.z;
-          p.z -= currentSpeed * p.speedScale * dt;
+          p.prevZ = p.z;
+          p.z -= currentSpeed * p.speedFactor * dt;
 
           if (p.z <= NEAR_Z) {
             resetParticle(p, false);
             continue;
           }
+
+          const depthRatio = 1 - Math.min(1, p.z / MAX_Z);
+          const alpha = Math.pow(depthRatio, 1.1) * 0.95;
+          if (alpha < 0.03) continue;
 
           getTunnelOffsetAtZ(p.z, curvePoint);
           const scale = fov / p.z;
@@ -577,50 +2069,42 @@
           const sx = cx + (wx * cosRoll - wy * sinRoll) * scale;
           const sy = cy + (wx * sinRoll + wy * cosRoll) * scale;
 
-          const depthRatio = 1 - Math.min(1, p.z / MAX_Z);
-          const alpha = Math.min(1, Math.pow(depthRatio, 1.1) * 1.1);
-
-          // Draw speed trail when moving faster than cruise speed
-          if (speedNorm > 0.08) {
-            const trailZ = Math.min(MAX_Z, prevZ + (currentSpeed - BASE_SPEED) * 0.065 * p.speedScale);
-            getTunnelOffsetAtZ(trailZ, curvePoint);
-            const trailScale = fov / trailZ;
+          if (trailFactor > 0.03) {
+            const tailZ = Math.min(MAX_Z, p.z + (p.prevZ - p.z) * (1.2 + trailFactor * 3.8));
+            getTunnelOffsetAtZ(tailZ, curvePoint);
+            const tailScale = fov / tailZ;
             const twx = p.x + curvePoint.x;
             const twy = p.y + curvePoint.y;
-            const tx = cx + (twx * cosRoll - twy * sinRoll) * trailScale;
-            const ty = cy + (twx * sinRoll + twy * cosRoll) * trailScale;
+            const tx = cx + (twx * cosRoll - twy * sinRoll) * tailScale;
+            const ty = cy + (twx * sinRoll + twy * cosRoll) * tailScale;
 
             const grad = ctx.createLinearGradient(sx, sy, tx, ty);
-            grad.addColorStop(0, getCoreRGBA(redMix, alpha * 0.92));
-            grad.addColorStop(0.45, getThemeRGBA(redMix, alpha * 0.52 * speedNorm));
-            grad.addColorStop(1, getThemeRGBA(redMix, 0));
+            grad.addColorStop(0, getTunnelCoreRGBA(alpha * 0.92));
+            grad.addColorStop(1, getTunnelRGBA(0));
 
             ctx.beginPath();
             ctx.moveTo(sx, sy);
             ctx.lineTo(tx, ty);
-            ctx.lineWidth = Math.max(0.8, p.size * (0.65 + depthRatio * 0.85));
+            ctx.lineWidth = Math.max(0.9, p.size * (0.45 + depthRatio * 0.6));
             ctx.strokeStyle = grad;
             ctx.stroke();
           }
 
-          // Small, crisp dot point (no halo)
-          const dotRadius = Math.max(0.75, p.size * (0.45 + depthRatio * 0.75));
+          const radius = Math.max(0.85, p.size * (0.4 + depthRatio * 0.85));
           ctx.beginPath();
-          ctx.arc(sx, sy, dotRadius, 0, Math.PI * 2);
-          ctx.fillStyle = getCoreRGBA(redMix, alpha);
+          ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+          ctx.fillStyle = getTunnelCoreRGBA(alpha);
           ctx.fill();
-
-          p.prevScreenX = sx;
-          p.prevScreenY = sy;
         }
+
+        requestAnimationFrame(animate);
       }
 
-      // Start animation loop once the window has loaded
-      window.onload = function () {
-        resize();
+      window.addEventListener('load', () => {
+        SynthwaveAudio.init();
         lastTime = performance.now();
         requestAnimationFrame(animate);
-      };
+      });
     })();
   </script>
 </body>
