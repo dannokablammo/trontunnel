@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>TRON // Wireframe Tunnel</title>
+  <style>
+    /* Reset and full-viewport lock */
+    *, *::before, *::after {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background-color: #02040a;
+      color: #00e5ff;
+      font-family: 'Courier New', Courier, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-touch-callout: none;
+      touch-action: none;
+      cursor: crosshair;
+    }
+
+    #tunnel-canvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      background: #02040a;
+    }
+
+    /* Initial prompt box centered horizontally, 1/4 from bottom, fades out on first click/tap */
+    #hint {
+      position: fixed;
+      bottom: 25%;
+      left: 50%;
+      transform: translate(-50%, 50%);
+      z-index: 15;
+      pointer-events: none;
+      padding: 12px 24px;
+      background: rgba(2, 10, 24, 0.72);
+      border: 1px solid rgba(0, 229, 255, 0.55);
+      border-radius: 8px;
+      box-shadow: 0 0 20px rgba(0, 229, 255, 0.25), inset 0 0 12px rgba(0, 229, 255, 0.12);
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
+      font-size: 14px;
+      letter-spacing: 0.08em;
+      color: #ccf7ff;
+      text-shadow: 0 0 10px rgba(0, 229, 255, 0.65);
+      white-space: nowrap;
+      transition: opacity 0.6s ease, transform 0.6s ease;
+    }
+
+    #hint.faded {
+      opacity: 0;
+      transform: translate(-50%, 50%) scale(0.95);
+    }
+
+    @media (max-width: 600px) {
+      #hint {
+        padding: 10px 18px;
+        font-size: 12px;
+        letter-spacing: 0.06em;
+      }
+    }
+  </style>
+</head>
+<body>
+  <!-- Main Full-Screen 3D Wireframe Tunnel Canvas -->
+  <canvas id="tunnel-canvas"></canvas>
+
+  <!-- Initial prompt box (fades out after first click/tap, reappears after 10s idle) -->
+  <div id="hint">Tap, hold, and drag around!</div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      // =========================================================================
+      // 1. CANVAS & HIGH-DPI SETUP
+      // =========================================================================
+      const canvas = document.getElementById('tunnel-canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+      const hintEl = document.getElementById('hint');
+
+      let width = 0;
+      let height = 0;
+      let dpr = 1;
+
+      function resize() {
+        dpr = Math.min(window.devicePixelRatio || 1, 2);
+        width = window.innerWidth;
+        height = window.innerHeight;
+        canvas.width = Math.floor(width * dpr);
+        canvas.height = Math.floor(height * dpr);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = '#02040a';
+        ctx.fillRect(0, 0, width, height);
+      }
+
+      window.addEventListener('resize', resize);
+      resize();
+
+      // =========================================================================
+      // 2. TUNNEL GEOMETRY (WIDESCREEN BEVELED RECTANGLE, LARGE GRID SPACING)
+      // =========================================================================
+      const HALF_W = 440;        // Corridor half-width (1.6:1 widescreen aspect)
+      const HALF_H = 275;        // Corridor half-height
+      const BEVEL = 88;          // 45-degree corner chamfer size
+
+      const RING_SPACING = 240;  // Large, architectural Tron grid spacing
+      const NUM_RINGS = 26;
+      const MAX_Z = NUM_RINGS * RING_SPACING;
+      const NEAR_Z = 20;
+
+      // Build cross-section perimeter vertices (clockwise starting top-left after bevel)
+      const ringVertX = [];
+      const ringVertY = [];
+
+      function pushSegment(x0, y0, x1, y1, subdivisions) {
+        for (let i = 0; i < subdivisions; i++) {
+          const t = i / subdivisions;
+          ringVertX.push(x0 + (x1 - x0) * t);
+          ringVertY.push(y0 + (y1 - y0) * t);
+        }
+      }
+
+      // Top wall (3 spacious panels)
+      pushSegment(-HALF_W + BEVEL, -HALF_H, HALF_W - BEVEL, -HALF_H, 3);
+      // Top-right 45-degree bevel
+      pushSegment(HALF_W - BEVEL, -HALF_H, HALF_W, -HALF_H + BEVEL, 1);
+      // Right wall (2 spacious panels)
+      pushSegment(HALF_W, -HALF_H + BEVEL, HALF_W, HALF_H - BEVEL, 2);
+      // Bottom-right 45-degree bevel
+      pushSegment(HALF_W, HALF_H - BEVEL, HALF_W - BEVEL, HALF_H, 1);
+      // Bottom wall (3 spacious panels)
+      pushSegment(HALF_W - BEVEL, HALF_H, -HALF_W + BEVEL, HALF_H, 3);
+      // Bottom-left 45-degree bevel
+      pushSegment(-HALF_W + BEVEL, HALF_H, -HALF_W, HALF_H - BEVEL, 1);
+      // Left wall (2 spacious panels)
+      pushSegment(-HALF_W, HALF_H - BEVEL, -HALF_W, -HALF_H + BEVEL, 2);
+      // Top-left 45-degree bevel
+      pushSegment(-HALF_W, -HALF_H + BEVEL, -HALF_W + BEVEL, -HALF_H, 1);
+
+      const RING_SEGMENTS = ringVertX.length; // 14 longitudinal rails
+
+      // Pre-allocate screen-space projection buffers for ring vertices
+      const projRingsX = Array.from({ length: NUM_RINGS }, () => new Float32Array(RING_SEGMENTS));
+      const projRingsY = Array.from({ length: NUM_RINGS }, () => new Float32Array(RING_SEGMENTS));
+      const ringZValues = new Float32Array(NUM_RINGS);
+
+      // =========================================================================
+      // 3. SPEED, STEERING & COLOR STATE
+      // =========================================================================
+      const BASE_SPEED = 420;           // Cruise speed (units/sec)
+      const MAX_SPEED = 2800;           // Full overdrive speed (units/sec)
+      const CLICK_IMPULSE = 680;        // Immediate boost kick on click
+      const RAMP_DURATION = 2.0;        // Fast, punchy 2-second hold ramp
+      const RUMBLE_RAMP_DURATION = 8.0; // Gradual 8-second build-up for rumbling movement
+      const IDLE_REAPPEAR_MS = 10000;   // Reappear prompt after 10s of inactivity
+
+      let isPointerDown = false;
+      let holdTime = 0;
+      let rumbleHoldTime = 0;
+      let clickBoost = 0;
+      let currentSpeed = BASE_SPEED;
+      let tunnelOffset = 0;
+      let elapsedTime = 0;
+      let fovKick = 0;
+      let chaosLevel = 0;
+
+      // Color blend: 0 = Tron cyan-blue, 1 = Overdrive crimson-red
+      let redMix = 0;
+      let clickRedPulse = 0;
+
+      // Smooth mouse/touch steering [-1..1]
+      let targetSteerX = 0;
+      let targetSteerY = 0;
+      let currentSteerX = 0;
+      let currentSteerY = 0;
+
+      // Prompt visibility & inactivity tracking
+      let hintHidden = false;
+      let lastActivityTime = performance.now();
+
+      function markActivity() {
+        lastActivityTime = performance.now();
+      }
+
+      function hideHint() {
+        if (!hintHidden) {
+          hintHidden = true;
+          hintEl.classList.add('faded');
+        }
+      }
+
+      function showHint() {
+        if (hintHidden) {
+          hintHidden = false;
+          hintEl.classList.remove('faded');
+        }
+      }
+
+      // =========================================================================
+      // 4. SPARSE DOT PARTICLES (SMALL CRISP POINTS WITH SPEED TRAILS)
+      // =========================================================================
+      const PARTICLE_COUNT = 48;
+      const particles = [];
+
+      function resetParticle(p, randomZ) {
+        // Distribute inside the beveled rectangular cross-section
+        const px = (Math.random() * 2 - 1) * (HALF_W - 45);
+        const py = (Math.random() * 2 - 1) * (HALF_H - 35);
+        p.x = px;
+        p.y = py;
+        p.z = randomZ ? (NEAR_Z + Math.random() * (MAX_Z - NEAR_Z)) : (MAX_Z - Math.random() * 400);
+        p.speedScale = 0.85 + Math.random() * 0.45;
+        p.size = 0.8 + Math.random() * 0.9;
+        p.prevScreenX = null;
+        p.prevScreenY = null;
+      }
+
+      for (let i = 0; i < PARTICLE_COUNT; i++) {
+        const p = {};
+        resetParticle(p, true);
+        particles.push(p);
+      }
+
+      // =========================================================================
+      // 5. TUNNEL CURVATURE & COLOR HELPERS
+      // =========================================================================
+      const curvePoint = { x: 0, y: 0 };
+
+      function getTunnelOffsetAtZ(z, out) {
+        const depthT = z / MAX_Z;
+        const curveFactor = depthT * depthT;
+        // Subtle organic drift layered underneath responsive mouse steering
+        const swayX = Math.sin(elapsedTime * 0.55) * 0.08;
+        const swayY = Math.cos(elapsedTime * 0.42) * 0.06;
+        // Controlled high-speed turbulent buffeting ripples along the tunnel depth
+        const turbX = chaosLevel > 0.01
+          ? (Math.sin(elapsedTime * 21 + depthT * 8.5) * 0.06 + Math.cos(elapsedTime * 31 - depthT * 12) * 0.04) * chaosLevel
+          : 0;
+        const turbY = chaosLevel > 0.01
+          ? (Math.cos(elapsedTime * 24 + depthT * 9.5) * 0.06 + Math.sin(elapsedTime * 35 - depthT * 11) * 0.04) * chaosLevel
+          : 0;
+        out.x = (currentSteerX + swayX + turbX) * 1650 * curveFactor;
+        out.y = (currentSteerY + swayY + turbY) * 1050 * curveFactor;
+      }
+
+      function lerp(a, b, t) {
+        return a + (b - a) * t;
+      }
+
+      function getThemeRGBA(mix, alpha) {
+        // Tron Electric Cyan-Blue (0, 215, 255) -> Overdrive Red (255, 32, 56)
+        const r = Math.round(lerp(0, 255, mix));
+        const g = Math.round(lerp(215, 32, mix));
+        const b = Math.round(lerp(255, 56, mix));
+        return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      }
+
+      function getCoreRGBA(mix, alpha) {
+        // Bright hot inner core for neon Tron wireframe lines
+        const r = Math.round(lerp(175, 255, mix));
+        const g = Math.round(lerp(248, 175, mix));
+        const b = Math.round(lerp(255, 185, mix));
+        return `rgba(${r}, ${g}, ${b}, ${alpha.toFixed(3)})`;
+      }
+
+      // =========================================================================
+      // 6. POINTER, MOUSE & TOUCH INPUT HANDLERS
+      // =========================================================================
+      function updateSteeringFromClient(clientX, clientY) {
+        if (width <= 0 || height <= 0) return;
+        targetSteerX = Math.max(-1, Math.min(1, (clientX / width) * 2 - 1));
+        targetSteerY = Math.max(-1, Math.min(1, (clientY / height) * 2 - 1));
+      }
+
+      function onPointerStart(clientX, clientY) {
+        markActivity();
+        hideHint();
+        updateSteeringFromClient(clientX, clientY);
+        isPointerDown = true;
+        clickBoost = Math.min(clickBoost + CLICK_IMPULSE, 1200);
+        fovKick = 1.0;
+        clickRedPulse = 1.0;
+      }
+
+      function onPointerEnd() {
+        markActivity();
+        isPointerDown = false;
+      }
+
+      window.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        onPointerStart(e.clientX, e.clientY);
+      });
+
+      window.addEventListener('mousemove', (e) => {
+        markActivity();
+        updateSteeringFromClient(e.clientX, e.clientY);
+      });
+
+      window.addEventListener('mouseup', onPointerEnd);
+      window.addEventListener('mouseleave', () => {
+        isPointerDown = false;
+      });
+      window.addEventListener('blur', () => {
+        isPointerDown = false;
+      });
+
+      window.addEventListener('touchstart', (e) => {
+        if (e.touches.length > 0) {
+          const t = e.touches[0];
+          onPointerStart(t.clientX, t.clientY);
+        }
+      }, { passive: true });
+
+      window.addEventListener('touchmove', (e) => {
+        markActivity();
+        if (e.touches.length > 0) {
+          const t = e.touches[0];
+          updateSteeringFromClient(t.clientX, t.clientY);
+        }
+      }, { passive: true });
+
+      window.addEventListener('touchend', onPointerEnd, { passive: true });
+      window.addEventListener('touchcancel', onPointerEnd, { passive: true });
+
+      // =========================================================================
+      // 7. MAIN ANIMATION LOOP
+      // =========================================================================
+      let lastTime = performance.now();
+
+      function animate(now) {
+        requestAnimationFrame(animate);
+
+        const dt = Math.min((now - lastTime) / 1000, 0.05);
+        lastTime = now;
+        elapsedTime += dt;
+
+        // Reappear prompt box after 10 seconds of inactivity
+        if (hintHidden && !isPointerDown && (now - lastActivityTime) >= IDLE_REAPPEAR_MS) {
+          showHint();
+        }
+
+        // --- Update Hold Ramp & Speed ---
+        if (isPointerDown) {
+          holdTime = Math.min(RAMP_DURATION, holdTime + dt);
+          rumbleHoldTime = Math.min(RUMBLE_RAMP_DURATION, rumbleHoldTime + dt);
+        } else {
+          holdTime = Math.max(0, holdTime - dt * 2.2);
+          rumbleHoldTime = Math.max(0, rumbleHoldTime - dt * 4.5);
+        }
+
+        // Punchy ease-out ramp curve so acceleration feels immediate
+        const rampProgress = holdTime / RAMP_DURATION;
+        const easedRamp = 1 - Math.pow(1 - rampProgress, 2.2);
+        const holdTargetSpeed = BASE_SPEED + (MAX_SPEED - BASE_SPEED) * easedRamp;
+
+        // Decay click boost impulse and FOV kick
+        clickBoost *= Math.exp(-3.6 * dt);
+        fovKick *= Math.exp(-4.5 * dt);
+
+        const targetSpeed = Math.min(MAX_SPEED + 450, holdTargetSpeed + clickBoost);
+        const speedResponse = isPointerDown ? 7.5 : 4.2;
+        currentSpeed += (targetSpeed - currentSpeed) * (1 - Math.exp(-speedResponse * dt));
+
+        // Normalized speed factor [0..1] for speed blur, FOV warp, and trails
+        const speedNorm = Math.max(0, Math.min(1, (currentSpeed - BASE_SPEED) / (MAX_SPEED - BASE_SPEED)));
+
+        // Gradual 8-second rumble/turbulence build-up while holding at high speed
+        const rumbleProgress = rumbleHoldTime / RUMBLE_RAMP_DURATION;
+        chaosLevel = Math.pow(rumbleProgress, 1.45) * speedNorm;
+
+        // Subtle micro-surges in forward velocity at peak rumble
+        const speedSurge = chaosLevel > 0.01
+          ? 1 + (Math.sin(elapsedTime * 24) * 0.05 + (Math.random() - 0.5) * 0.06) * chaosLevel
+          : 1;
+
+        // Advance forward along tunnel
+        tunnelOffset = (tunnelOffset + currentSpeed * speedSurge * dt) % RING_SPACING;
+
+        // --- Update Gradual Red Color Shift ---
+        // Stay red while held down; quick clicks still produce a smooth momentary red pulse
+        clickRedPulse = Math.max(0, clickRedPulse - dt * 2.4);
+        const targetRed = isPointerDown ? 1.0 : clickRedPulse;
+        const redRate = targetRed > redMix ? 4.2 : 3.0;
+        redMix += (targetRed - redMix) * (1 - Math.exp(-redRate * dt));
+
+        // --- Update Smooth Mouse Steering ---
+        const steerSmooth = 1 - Math.exp(-4.8 * dt);
+        currentSteerX += (targetSteerX - currentSteerX) * steerSmooth;
+        currentSteerY += (targetSteerY - currentSteerY) * steerSmooth;
+
+        // Camera banking roll proportional to horizontal steering + controlled roll rumble
+        const rollJitter = chaosLevel > 0.01
+          ? (Math.sin(elapsedTime * 22) * 0.02 + Math.cos(elapsedTime * 35) * 0.012 + (Math.random() - 0.5) * 0.02) * chaosLevel
+          : 0;
+        const rollAngle = -currentSteerX * 0.14 + rollJitter;
+        const cosRoll = Math.cos(rollAngle);
+        const sinRoll = Math.sin(rollAngle);
+
+        // Dynamic FOV stretches perspective as speed increases, with gentle rumble pulsing
+        const minDim = Math.min(width, height);
+        const baseFov = minDim * 0.85;
+        const fovTurbulence = chaosLevel > 0.01
+          ? (Math.sin(elapsedTime * 28) * 0.02 + (Math.random() - 0.5) * 0.02) * chaosLevel
+          : 0;
+        const fov = baseFov * (1 - speedNorm * 0.28 - fovKick * 0.08 + fovTurbulence);
+
+        // Gradual rumbling camera shake & buffeting (builds smoothly over 8 seconds)
+        const shakeMag = chaosLevel * 9.5;
+        const buffetX = Math.sin(elapsedTime * 34) * chaosLevel * 4.5;
+        const buffetY = Math.cos(elapsedTime * 41) * chaosLevel * 4.5;
+        const cx = width * 0.5 + buffetX + (Math.random() - 0.5) * shakeMag;
+        const cy = height * 0.5 + buffetY + (Math.random() - 0.5) * shakeMag;
+
+        // --- Background Clear with Progressive Speed Motion Blur ---
+        // Higher speed = lower clear alpha = stronger wireframe motion-blur trails
+        const clearAlpha = lerp(0.46, 0.14, Math.pow(speedNorm, 0.85));
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.fillStyle = `rgba(2, 4, 10, ${clearAlpha.toFixed(3)})`;
+        ctx.fillRect(0, 0, width, height);
+
+        // Subtle vanishing-point glow in the distance
+        getTunnelOffsetAtZ(MAX_Z, curvePoint);
+        const vpScale = fov / MAX_Z;
+        const vpRotX = curvePoint.x * cosRoll - curvePoint.y * sinRoll;
+        const vpRotY = curvePoint.x * sinRoll + curvePoint.y * cosRoll;
+        const vpX = cx + vpRotX * vpScale;
+        const vpY = cy + vpRotY * vpScale;
+
+        const glowRadius = minDim * (0.24 + speedNorm * 0.12);
+        const vpGrad = ctx.createRadialGradient(vpX, vpY, 0, vpX, vpY, glowRadius);
+        vpGrad.addColorStop(0, getThemeRGBA(redMix, 0.16 + speedNorm * 0.14));
+        vpGrad.addColorStop(0.5, getThemeRGBA(redMix, 0.05 + speedNorm * 0.04));
+        vpGrad.addColorStop(1, 'rgba(2, 4, 10, 0)');
+        ctx.fillStyle = vpGrad;
+        ctx.fillRect(0, 0, width, height);
+
+        // Switch to additive blending for authentic glowing Tron neon lines
+        ctx.globalCompositeOperation = 'lighter';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+
+        // --- Project All Tunnel Rings ---
+        for (let r = 0; r < NUM_RINGS; r++) {
+          let z = (r + 1) * RING_SPACING - tunnelOffset;
+          if (z < NEAR_Z) z = NEAR_Z;
+          ringZValues[r] = z;
+
+          getTunnelOffsetAtZ(z, curvePoint);
+          const scale = fov / z;
+          const outX = projRingsX[r];
+          const outY = projRingsY[r];
+          const depthRatio = 1 - Math.min(1, z / MAX_Z);
+
+          // Subtle erratic energy jitter on vertices at peak rumble
+          const ringJitter = chaosLevel > 0.1 ? chaosLevel * depthRatio * 1.5 : 0;
+
+          for (let s = 0; s < RING_SEGMENTS; s++) {
+            const wx = ringVertX[s] + curvePoint.x;
+            const wy = ringVertY[s] + curvePoint.y;
+            const rx = wx * cosRoll - wy * sinRoll;
+            const ry = wx * sinRoll + wy * cosRoll;
+            outX[s] = cx + rx * scale + (ringJitter ? (Math.random() - 0.5) * ringJitter : 0);
+            outY[s] = cy + ry * scale + (ringJitter ? (Math.random() - 0.5) * ringJitter : 0);
+          }
+        }
+
+        // --- Draw Longitudinal Grid Rails (Far to Near) ---
+        for (let r = NUM_RINGS - 1; r >= 1; r--) {
+          const zNear = ringZValues[r - 1];
+          const depthRatio = 1 - Math.min(1, zNear / MAX_Z);
+          const alpha = Math.pow(depthRatio, 1.6) * 0.72;
+          if (alpha < 0.015) continue;
+
+          const xA = projRingsX[r];
+          const yA = projRingsY[r];
+          const xB = projRingsX[r - 1];
+          const yB = projRingsY[r - 1];
+
+          ctx.beginPath();
+          for (let s = 0; s < RING_SEGMENTS; s++) {
+            ctx.moveTo(xA[s], yA[s]);
+            ctx.lineTo(xB[s], yB[s]);
+          }
+
+          // Outer neon bloom pass
+          ctx.lineWidth = 1.6 + depthRatio * 2.4;
+          ctx.strokeStyle = getThemeRGBA(redMix, alpha * 0.42);
+          ctx.stroke();
+
+          // Crisp hot inner core pass
+          ctx.lineWidth = 0.75 + depthRatio * 0.9;
+          ctx.strokeStyle = getCoreRGBA(redMix, alpha * 0.78);
+          ctx.stroke();
+        }
+
+        // --- Draw Beveled Rectangular Tunnel Rings (Far to Near) ---
+        for (let r = NUM_RINGS - 1; r >= 0; r--) {
+          const z = ringZValues[r];
+          const depthRatio = 1 - Math.min(1, z / MAX_Z); // 0 = far, 1 = near
+          // Subtle electrical flicker on rings during peak overdrive rumble
+          const flicker = chaosLevel > 0.15 ? (1 - (Math.random() * 0.12 * chaosLevel)) : 1;
+          const alpha = Math.pow(depthRatio, 1.55) * 0.95 * flicker;
+          if (alpha < 0.015) continue;
+
+          const rx = projRingsX[r];
+          const ry = projRingsY[r];
+
+          ctx.beginPath();
+          ctx.moveTo(rx[0], ry[0]);
+          for (let s = 1; s < RING_SEGMENTS; s++) {
+            ctx.lineTo(rx[s], ry[s]);
+          }
+          ctx.closePath();
+
+          // Outer Tron glow pass
+          ctx.lineWidth = 2.0 + depthRatio * 3.6;
+          ctx.strokeStyle = getThemeRGBA(redMix, alpha * 0.42);
+          ctx.stroke();
+
+          // Crisp inner wireframe pass
+          ctx.lineWidth = 0.85 + depthRatio * 1.15;
+          ctx.strokeStyle = getCoreRGBA(redMix, alpha * 0.92);
+          ctx.stroke();
+        }
+
+        // --- Peripheral Radial Speed Streaks at High Speed ---
+        if (speedNorm > 0.18) {
+          const streakIntensity = (speedNorm - 0.18) / 0.82;
+          const numStreaks = Math.floor(12 + streakIntensity * 28 + chaosLevel * 8);
+          const maxR = Math.hypot(width, height) * 0.65;
+
+          ctx.lineWidth = 1.2 + streakIntensity * 1.6 + chaosLevel * 0.5;
+          for (let i = 0; i < numStreaks; i++) {
+            const angle = (i / numStreaks) * Math.PI * 2 + Math.sin(elapsedTime * 11 + i * 3.1) * (0.06 + chaosLevel * 0.08);
+            const innerR = maxR * (0.46 + ((i * 37 + Math.floor(elapsedTime * (28 + chaosLevel * 18))) % 17) / 44);
+            const outerR = innerR + maxR * (0.14 + streakIntensity * 0.24 + chaosLevel * 0.08);
+
+            const sx0 = cx + Math.cos(angle) * innerR;
+            const sy0 = cy + Math.sin(angle) * innerR;
+            const sx1 = cx + Math.cos(angle) * outerR;
+            const sy1 = cy + Math.sin(angle) * outerR;
+
+            ctx.beginPath();
+            ctx.moveTo(sx0, sy0);
+            ctx.lineTo(sx1, sy1);
+            ctx.strokeStyle = getThemeRGBA(redMix, streakIntensity * 0.26);
+            ctx.stroke();
+          }
+        }
+
+        // --- Update & Render Small Crisp Dot Particles with Speed Trails ---
+        for (let i = 0; i < PARTICLE_COUNT; i++) {
+          const p = particles[i];
+          const prevZ = p.z;
+          p.z -= currentSpeed * p.speedScale * dt;
+
+          if (p.z <= NEAR_Z) {
+            resetParticle(p, false);
+            continue;
+          }
+
+          getTunnelOffsetAtZ(p.z, curvePoint);
+          const scale = fov / p.z;
+          const wx = p.x + curvePoint.x;
+          const wy = p.y + curvePoint.y;
+          const sx = cx + (wx * cosRoll - wy * sinRoll) * scale;
+          const sy = cy + (wx * sinRoll + wy * cosRoll) * scale;
+
+          const depthRatio = 1 - Math.min(1, p.z / MAX_Z);
+          const alpha = Math.min(1, Math.pow(depthRatio, 1.1) * 1.1);
+
+          // Draw speed trail when moving faster than cruise speed
+          if (speedNorm > 0.08) {
+            const trailZ = Math.min(MAX_Z, prevZ + (currentSpeed - BASE_SPEED) * 0.065 * p.speedScale);
+            getTunnelOffsetAtZ(trailZ, curvePoint);
+            const trailScale = fov / trailZ;
+            const twx = p.x + curvePoint.x;
+            const twy = p.y + curvePoint.y;
+            const tx = cx + (twx * cosRoll - twy * sinRoll) * trailScale;
+            const ty = cy + (twx * sinRoll + twy * cosRoll) * trailScale;
+
+            const grad = ctx.createLinearGradient(sx, sy, tx, ty);
+            grad.addColorStop(0, getCoreRGBA(redMix, alpha * 0.92));
+            grad.addColorStop(0.45, getThemeRGBA(redMix, alpha * 0.52 * speedNorm));
+            grad.addColorStop(1, getThemeRGBA(redMix, 0));
+
+            ctx.beginPath();
+            ctx.moveTo(sx, sy);
+            ctx.lineTo(tx, ty);
+            ctx.lineWidth = Math.max(0.8, p.size * (0.65 + depthRatio * 0.85));
+            ctx.strokeStyle = grad;
+            ctx.stroke();
+          }
+
+          // Small, crisp dot point (no halo)
+          const dotRadius = Math.max(0.75, p.size * (0.45 + depthRatio * 0.75));
+          ctx.beginPath();
+          ctx.arc(sx, sy, dotRadius, 0, Math.PI * 2);
+          ctx.fillStyle = getCoreRGBA(redMix, alpha);
+          ctx.fill();
+
+          p.prevScreenX = sx;
+          p.prevScreenY = sy;
+        }
+      }
+
+      // Start animation loop once the window has loaded
+      window.onload = function () {
+        resize();
+        lastTime = performance.now();
+        requestAnimationFrame(animate);
+      };
+    })();
+  </script>
+</body>
+</html>
